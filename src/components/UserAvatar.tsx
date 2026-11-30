@@ -15,7 +15,7 @@ interface UserAvatarProps {
   roundedClassName?: string;
 }
 
-export const UserAvatar: React.FC<UserAvatarProps> = ({
+export const UserAvatar: React.FC<UserAvatarProps> = React.memo(({
   src,
   name = 'Utilizador',
   className = '',
@@ -95,6 +95,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
           className={`${sizeClassName} ${roundedClassName} object-cover border border-slate-200/80 shadow-sm`}
           referrerPolicy="no-referrer"
           loading="lazy"
+          decoding="async"
         />
       ) : (
         <div
@@ -115,4 +116,4 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       )}
     </div>
   );
-};
+});

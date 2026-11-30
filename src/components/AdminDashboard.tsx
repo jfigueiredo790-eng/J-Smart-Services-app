@@ -565,10 +565,10 @@ export const AdminDashboard: React.FC = () => {
         </button>
 
         <button
-          onClick={() => {
+          onClick={async () => {
             setAdminTab('tests');
             if (!testResults) {
-              setTestResults(runAutoTestSuite());
+              setTestResults(await runAutoTestSuite());
             }
           }}
           className={`px-4 py-2.5 rounded-xl transition-all whitespace-nowrap flex items-center gap-1.5 ${adminTab === 'tests' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
@@ -3227,7 +3227,7 @@ export const AdminDashboard: React.FC = () => {
               </div>
 
               <button
-                onClick={() => setTestResults(runAutoTestSuite())}
+                onClick={async () => setTestResults(await runAutoTestSuite())}
                 className="bg-slate-900 hover:bg-slate-800 text-white text-xs font-black px-4 py-2.5 rounded-xl transition-all shadow-md flex items-center gap-2"
               >
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />

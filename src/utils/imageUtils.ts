@@ -1,5 +1,12 @@
-import { ref, uploadBytes, uploadString, getDownloadURL } from 'firebase/storage';
-import { storage } from '../lib/firebase';
+import { getStorageLazy } from '../lib/firebase';
+
+const loadStorageSdk = async () => {
+  const [storage, mod] = await Promise.all([
+    getStorageLazy(),
+    import('firebase/storage')
+  ]);
+  return { storage, ...mod };
+};
 
 /**
  * Checks if an avatar URL is an Unsplash/stock/fake placeholder
@@ -223,6 +230,7 @@ export const uploadProfilePhotoToStorage = async (
     // Attempt Firebase Storage with a strict 1.8-second timeout race
     const storagePromise = (async () => {
       try {
+        const { storage, ref, uploadString, getDownloadURL } = await loadStorageSdk();
         const storageRef = ref(storage, storagePath);
         const uploadResult = await uploadString(storageRef, compressedDataUrl, 'data_url', {
           contentType: 'image/jpeg'
@@ -303,6 +311,7 @@ export const uploadWorkPostImageToStorage = async (
     // Attempt Firebase Storage with a strict 2.0-second race
     const storagePromise = (async () => {
       try {
+        const { storage, ref, uploadString, getDownloadURL } = await loadStorageSdk();
         const storageRef = ref(storage, storagePath);
         const uploadResult = await uploadString(storageRef, compressedDataUrl, 'data_url', {
           contentType: 'image/jpeg'
@@ -384,6 +393,7 @@ export const uploadPaymentProofToStorage = async (
     // Attempt Firebase Storage upload first for PDFs (especially >700KB)
     try {
       const storagePromise = (async () => {
+        const { storage, ref, uploadBytes, getDownloadURL } = await loadStorageSdk();
         const storageRef = ref(storage, storagePath);
         const uploadResult = await uploadBytes(storageRef, file, { contentType: 'application/pdf' });
         const downloadUrl = await getDownloadURL(uploadResult.ref);
@@ -428,6 +438,7 @@ export const uploadPaymentProofToStorage = async (
 
   try {
     const storagePromise = (async () => {
+      const { storage, ref, uploadString, getDownloadURL } = await loadStorageSdk();
       const storageRef = ref(storage, storagePath);
       const uploadResult = await uploadString(storageRef, compressedDataUrl, 'data_url', {
         contentType: 'image/jpeg'

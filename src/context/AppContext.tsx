@@ -36,7 +36,6 @@ import {
   isValidPaidPlanKey
 } from '../utils/planUtils';
 import { isNotificationForUser } from '../utils/notificationUtils';
-import { runFullSystemTestSuite } from '../utils/systemTestSuite';
 import { 
   RECOVERY_MESSAGES, 
   checkRecoveryRateLimit,
@@ -58,42 +57,27 @@ import {
   OFFICIAL_ADMIN_PHONES_CANONICAL
 } from '../utils/phoneAuthUtils';
 import { CATEGORIES, DEFAULT_ADMIN_USER, MOCK_USERS, MOCK_PROFESSIONALS, MOCK_WORK_FEED_POSTS } from '../mockData';
-import { safeStorageGet, safeStorageSet, safeStorageRemove, sanitizeFeedPostsForStorage } from '../utils/storageUtils';
+import { safeStorageGet, safeStorageSet, safeStorageRemove, sanitizeFeedPostsForStorage, scheduleStorageSet } from '../utils/storageUtils';
 import { sanitizeMediaUrl, stripSensitiveFields, sanitizePlatformSettings, computeSha256Hex } from '../utils/securityUtils';
 import { logFirestoreWarning, OperationType } from '../utils/firestoreErrors';
 import { OFFICIAL_APP_URL } from '../config/domain';
-import {
-  generateLegacyAccountsReadOnlyReport,
-  relinkSingleLegacyAccountSafe,
-  executeLegacyBatchMigrationSafe,
-  executeGlobalSequentialLegacyMigrationSafe,
-  sendLegacyPasswordResetEmailSafe,
+import type {
   LegacyAccountsReadOnlyReport,
   RelinkLegacyAccountResult,
   BatchMigrationResult,
   GlobalMigrationProgress,
-  GlobalSequentialMigrationResult,
-  DEFAULT_MIGRATION_BATCH_SIZE
+  GlobalSequentialMigrationResult
 } from '../utils/legacyMigrationService';
-import {
-  PhoneIndexSnapshotEntry,
-  submitAccountRecoveryRequestPublicSafe,
-  listAccountRecoveryRequestsAdminSafe,
-  listPhoneLoginIndexAdminSafe,
-  updateAccountRecoveryStatusAdminSafe,
-  approveAccountRecoveryAdminSafe,
-  verifyResetLinkCodeSafe,
-  confirmPasswordResetSafe,
-  isAuthorizedAdminActor,
-  RECOVERY_STATUS_LABELS
-} from '../utils/accountRecoveryService';
+import type { PhoneIndexSnapshotEntry } from '../utils/accountRecoveryService';
 import {
   isArchivedOrDeletedAccountRecord,
   deduplicateCanonicalUsers,
   deduplicateCanonicalProfessionals,
   generateLiveDuplicateAuditReportSafe,
-  LiveDuplicateAuditReport
+  type LiveDuplicateAuditReport
 } from '../utils/userDeduplicationUtils';
+
+const DEFAULT_MIGRATION_BATCH_SIZE = 5;
 import { db, auth } from '../lib/firebase';
 import { 
   createUserWithEmailAndPassword, 
@@ -494,7 +478,7 @@ interface AppContextType {
 
   addStaffAdmin: (staffData: { name: string; email: string; phone: string; adminSubRole: AdminSubRole }) => void;
   logAdminAction: (action: string, targetId?: string, details?: string) => Promise<AdminAuditLog>;
-  runAutoTestSuite: () => { success: boolean; totalTests: number; passedTests: number; logResults: { step: string; status: 'pass' | 'fail'; message: string }[] };
+  runAutoTestSuite: () => Promise<{ success: boolean; totalTests: number; passedTests: number; logResults: { step: string; status: 'pass' | 'fail'; message: string }[] }>;
 
   // Auto Approval Helper
   checkProAutoApproval: (pro: Partial<ProfessionalProfile>) => { isApproved: boolean; missingFields: string[] };
@@ -629,6 +613,7 @@ export const checkProAutoApproval = (pro: Partial<ProfessionalProfile>): { isApp
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+  const activeCredentialLoginRef = useRef<boolean>(false);
 
   // Load state from local storage safely without plaintext secrets, archived migration copies, or duplicates
   const [professionals, setProfessionals] = useState<ProfessionalProfile[]>(() => {
@@ -752,10 +737,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return CATEGORIES;
     }
   });
-
-  useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_cats`, JSON.stringify(categories));
-  }, [categories]);
 
   const [requests, setRequests] = useState<ServiceRequest[]>(() => {
     const saved = safeStorageGet(`${LOCAL_STORAGE_KEY}_reqs`);
@@ -887,7 +868,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_notifications`, JSON.stringify(notifications));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_notifications`, () => JSON.stringify(notifications), 700);
   }, [notifications]);
 
   // Work Feed State & Sub Expired Prompt
@@ -905,8 +886,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
 
   useEffect(() => {
-    const sanitized = sanitizeFeedPostsForStorage(workFeedPosts);
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_feed_posts`, JSON.stringify(sanitized));
+    scheduleStorageSet(
+      `${LOCAL_STORAGE_KEY}_feed_posts`,
+      () => JSON.stringify(sanitizeFeedPostsForStorage(workFeedPosts)),
+      800
+    );
   }, [workFeedPosts]);
 
   const [isSubExpiredModalOpen, setIsSubExpiredModalOpen] = useState(false);
@@ -1201,57 +1185,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const unreadNotificationsCount = notifications.filter(n => {
-    if (n.read) return false;
-    return isNotificationForUser(n, currentUser);
-  }).length;
+  const unreadNotificationsCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < notifications.length; i += 1) {
+      const n = notifications[i];
+      if (!n.read && isNotificationForUser(n, currentUser)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [notifications, currentUser]);
+
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(stripSensitiveFields(currentUser)));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_user`, () => JSON.stringify(stripSensitiveFields(currentUser)), 200);
   }, [currentUser]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_cats`, JSON.stringify(categories));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_cats`, () => JSON.stringify(categories), 700);
   }, [categories]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_pros`, JSON.stringify(professionals.map(p => stripSensitiveFields(p))));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_pros`, () => JSON.stringify(professionals.map(p => stripSensitiveFields(p))), 750);
   }, [professionals]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_reqs`, JSON.stringify(requests));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_reqs`, () => JSON.stringify(requests), 700);
   }, [requests]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_msgs`, JSON.stringify(messages));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_msgs`, () => JSON.stringify(messages), 700);
   }, [messages]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_revs`, JSON.stringify(reviews));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_revs`, () => JSON.stringify(reviews), 800);
   }, [reviews]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_txs`, JSON.stringify(allWalletTransactions));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_txs`, () => JSON.stringify(allWalletTransactions), 800);
   }, [allWalletTransactions]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_reports`, JSON.stringify(reports));
-  }, [reports]);
+    if (reports.length === 0 && currentUser.role !== 'admin') return;
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_reports`, () => JSON.stringify(reports), 900);
+  }, [reports, currentUser.role]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_audit_logs`, JSON.stringify(auditLogs));
-  }, [auditLogs]);
+    if (currentUser.role !== 'admin') return;
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_audit_logs`, () => JSON.stringify(auditLogs), 900);
+  }, [auditLogs, currentUser.role]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_settings`, JSON.stringify(sanitizePlatformSettings(platformSettings)));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_settings`, () => JSON.stringify(sanitizePlatformSettings(platformSettings)), 700);
   }, [platformSettings]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_is_logged_in`, JSON.stringify(isLoggedIn));
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_is_logged_in`, () => JSON.stringify(isLoggedIn), 150);
   }, [isLoggedIn]);
 
   useEffect(() => {
-    safeStorageSet(`${LOCAL_STORAGE_KEY}_users`, JSON.stringify(allUsers.map(u => stripSensitiveFields(u))));
-  }, [allUsers]);
+    if (currentUser.role !== 'admin' && allUsers.length > 5) return;
+    scheduleStorageSet(`${LOCAL_STORAGE_KEY}_users`, () => JSON.stringify(allUsers.map(u => stripSensitiveFields(u))), 850);
+  }, [allUsers, currentUser.role]);
 
   const loginUser = (user: User, role?: UserRole) => {
     const cleanUserInput = stripSensitiveFields(user);
@@ -1371,7 +1365,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newLog;
   };
 
-  const runAutoTestSuite = () => {
+  const runAutoTestSuite = async () => {
+    const { runFullSystemTestSuite } = await import('../utils/systemTestSuite');
     const report = runFullSystemTestSuite();
     return {
       success: report.status === 'ALL_PASSED',
@@ -1385,7 +1380,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Firebase Auth listener (zero unverified elevation + automatic non-destructive phone index sync)
+  // Firebase Auth listener (zero unverified elevation + skip duplicate work during active login)
   useEffect(() => {
     const authUnsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
@@ -1400,14 +1395,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      setFirebaseAuthUid(fbUser.uid);
+      // Skip redundant Firestore round-trips when loginUserWithCredentialsAsync / loginAdminWithGoogleAsync
+      // is already loading and applying this exact user's session in the same tick.
+      if (activeCredentialLoginRef.current) {
+        return;
+      }
 
       try {
         const userDoc = await getDoc(doc(db, 'users', fbUser.uid));
         const fbEmailLower = (fbUser.email || '').trim().toLowerCase();
         const isSuperAdminEmail = Boolean(fbUser.emailVerified && fbEmailLower === OFFICIAL_ADMIN_EMAIL);
         let isAdminDoc = false;
-        if (!isSuperAdminEmail) {
+        const shouldCheckAdminCollections =
+          !isSuperAdminEmail &&
+          (!userDoc.exists() || userDoc.data()?.role === 'admin' || fbEmailLower === OFFICIAL_ADMIN_EMAIL);
+        if (shouldCheckAdminCollections) {
           const [adminDoc, adminPtDoc] = await Promise.allSettled([
             getDoc(doc(db, 'admins', fbUser.uid)),
             getDoc(doc(db, 'administradores', fbUser.uid))
@@ -1449,6 +1451,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           if (uData.isDeleted === true || uData.status === 'deleted') {
             await signOut(auth).catch(() => {});
+            setFirebaseAuthUid(null);
             setIsLoggedIn(false);
             setCurrentUser(CLEAN_GUEST_USER);
             return;
@@ -1463,12 +1466,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 avatar: uData.avatar || prev.avatar || '',
                 photoURL: uData.photoURL || uData.avatar || prev.photoURL || prev.avatar || ''
               });
-              safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(merged));
               return merged;
             });
             setIsLoggedIn(true);
+            setFirebaseAuthUid(fbUser.uid);
 
-            // Silently sync phone_login_index for seamless future phone-only logins
+            // Silently sync phone_login_index in background
             const phoneForIndex = uData.phone || (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL ? OFFICIAL_ADMIN_PRIMARY_PHONE_DISPLAY : '');
             if (phoneForIndex) {
               syncPhoneIndexSilently(phoneForIndex);
@@ -1489,17 +1492,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             role: 'admin' as UserRole,
             adminSubRole: 'super_admin' as AdminSubRole
           });
-          setCurrentUser(prev => {
-            const merged = stripSensitiveFields({ ...prev, ...adminUser });
-            safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(merged));
-            return merged;
-          });
+          setCurrentUser(prev => stripSensitiveFields({ ...prev, ...adminUser }));
           setIsLoggedIn(true);
+          setFirebaseAuthUid(fbUser.uid);
           for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
             syncPhoneIndexSilently(`+${adminCanonDigits}`);
           }
+        } else {
+          setFirebaseAuthUid(fbUser.uid);
         }
       } catch (authErr) {
+        setFirebaseAuthUid(fbUser.uid);
         logFirestoreWarning(authErr, OperationType.GET, `users/${fbUser.uid}`);
       }
     });
@@ -1602,11 +1605,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentUser?.isDeleted
   ]);
 
-  // Scoped Firestore listeners (only attached once authenticated)
+  // Scoped Firestore listeners (attached ONCE per resolved authenticated session — no double-mount storm)
   useEffect(() => {
-    if (!firebaseAuthUid) return;
+    if (!firebaseAuthUid || currentUser?.id !== firebaseAuthUid) return;
 
     const unsubscribes: (() => void)[] = [];
+    let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+    let isDisposed = false;
     const activeUid = firebaseAuthUid;
     const isAdminUser = currentUser?.role === 'admin';
     const isProCapable = isAdminUser || currentUser?.role === 'profissional' || currentUser?.accountType === 'duplo' || currentUser?.accountType === 'profissional';
@@ -1730,9 +1735,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setCurrentUser(prevUser => {
                 if (!prevUser || prevUser.id === 'guest-client') return prevUser;
                 const preservedRole: UserRole = prevUser.accountType === 'duplo' ? prevUser.role : uData.role;
-                const merged = stripSensitiveFields({ ...prevUser, ...uData, role: preservedRole });
-                safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(merged));
-                return merged;
+                return stripSensitiveFields({ ...prevUser, ...uData, role: preservedRole });
               });
             }
           }
@@ -1808,21 +1811,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }, (err) => logFirestoreWarning(err, OperationType.LIST, 'chat_messages')));
 
-      // 5. Reviews
-      unsubscribes.push(onSnapshot(collection(db, 'reviews'), (snapshot) => {
-        if (!snapshot.empty || !snapshot.metadata.fromCache) {
-          const fsRevs: Review[] = [];
-          snapshot.forEach(docSnap => fsRevs.push({ id: docSnap.id, ...docSnap.data() } as Review));
-          setReviews(prev => {
-            const fsIds = new Set(fsRevs.map(r => r.id));
-            const localOnly = prev.filter(r => !fsIds.has(r.id) && pendingWriteIdsRef.current.has(r.id));
-            const merged = [...fsRevs, ...localOnly];
-            safeStorageSet(`${LOCAL_STORAGE_KEY}_revs`, JSON.stringify(merged));
-            return merged;
-          });
-        }
-      }, (err) => logFirestoreWarning(err, OperationType.LIST, 'reviews')));
-
       // 5c. App Notifications (scoped to own UID or broadcast channels)
       const notifsSource = isAdminUser
         ? collection(db, 'app_notifications')
@@ -1836,41 +1824,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const localOnly = prev.filter(n => !fsIds.has(n.id) && (['notif-1', 'notif-cli-1', 'notif-admin-1'].includes(n.id) || pendingWriteIdsRef.current.has(n.id)));
             const merged = [...fsNotifs, ...localOnly];
             merged.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-            safeStorageSet(`${LOCAL_STORAGE_KEY}_notifications`, JSON.stringify(merged));
             return merged;
           });
         }
       }, (err) => logFirestoreWarning(err, OperationType.LIST, 'app_notifications')));
-
-      // 5d. Reports (Admin: all; User: own submitted reports)
-      const reportsSource = isAdminUser
-        ? collection(db, 'reports')
-        : query(collection(db, 'reports'), where('reporterId', '==', activeUid));
-      unsubscribes.push(onSnapshot(reportsSource, (snapshot) => {
-        if (!snapshot.empty || !snapshot.metadata.fromCache) {
-          const fsReports: UserReport[] = [];
-          snapshot.forEach(docSnap => fsReports.push({ id: docSnap.id, ...docSnap.data() } as UserReport));
-          setReports(prev => {
-            const fsIds = new Set(fsReports.map(r => r.id));
-            const localOnly = prev.filter(r => !fsIds.has(r.id) && pendingWriteIdsRef.current.has(r.id));
-            const merged = [...fsReports, ...localOnly];
-            safeStorageSet(`${LOCAL_STORAGE_KEY}_reports`, JSON.stringify(merged));
-            return merged;
-          });
-        }
-      }, (err) => logFirestoreWarning(err, OperationType.LIST, 'reports')));
-
-      // 6. Admin Audit Logs (Strictly Admin only)
-      if (isAdminUser) {
-        unsubscribes.push(onSnapshot(collection(db, 'admin_audit_logs'), (snapshot) => {
-          if (!snapshot.empty) {
-            const fsLogs: AdminAuditLog[] = [];
-            snapshot.forEach(docSnap => fsLogs.push({ id: docSnap.id, ...docSnap.data() } as AdminAuditLog));
-            fsLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            setAuditLogs(fsLogs);
-          }
-        }, (err) => logFirestoreWarning(err, OperationType.LIST, 'admin_audit_logs')));
-      }
 
       // 7. Platform Settings (sanitized)
       unsubscribes.push(onSnapshot(doc(db, 'platform_settings', 'global_config'), (docSnap) => {
@@ -1880,15 +1837,61 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }, (err) => logFirestoreWarning(err, OperationType.GET, 'platform_settings/global_config')));
 
-      // 7b. Code of Conduct
-      unsubscribes.push(onSnapshot(doc(db, 'platform_settings', 'code_of_conduct'), (docSnap) => {
-        if (docSnap.exists()) {
-          const conductData = docSnap.data();
-          if (Array.isArray(conductData?.rules) && conductData.rules.length > 0) {
-            setCodeOfConductRules(conductData.rules);
+      // Defer secondary lower-priority listeners slightly so primary screen & login hydration gets full priority
+      deferredTimer = setTimeout(() => {
+        if (isDisposed) return;
+
+        // 5. Reviews
+        unsubscribes.push(onSnapshot(collection(db, 'reviews'), (snapshot) => {
+          if (!snapshot.empty || !snapshot.metadata.fromCache) {
+            const fsRevs: Review[] = [];
+            snapshot.forEach(docSnap => fsRevs.push({ id: docSnap.id, ...docSnap.data() } as Review));
+            setReviews(prev => {
+              const fsIds = new Set(fsRevs.map(r => r.id));
+              const localOnly = prev.filter(r => !fsIds.has(r.id) && pendingWriteIdsRef.current.has(r.id));
+              return [...fsRevs, ...localOnly];
+            });
           }
+        }, (err) => logFirestoreWarning(err, OperationType.LIST, 'reviews')));
+
+        // 5d. Reports (Admin: all; User: own submitted reports)
+        const reportsSource = isAdminUser
+          ? collection(db, 'reports')
+          : query(collection(db, 'reports'), where('reporterId', '==', activeUid));
+        unsubscribes.push(onSnapshot(reportsSource, (snapshot) => {
+          if (!snapshot.empty || !snapshot.metadata.fromCache) {
+            const fsReports: UserReport[] = [];
+            snapshot.forEach(docSnap => fsReports.push({ id: docSnap.id, ...docSnap.data() } as UserReport));
+            setReports(prev => {
+              const fsIds = new Set(fsReports.map(r => r.id));
+              const localOnly = prev.filter(r => !fsIds.has(r.id) && pendingWriteIdsRef.current.has(r.id));
+              return [...fsReports, ...localOnly];
+            });
+          }
+        }, (err) => logFirestoreWarning(err, OperationType.LIST, 'reports')));
+
+        // 6. Admin Audit Logs (Strictly Admin only)
+        if (isAdminUser) {
+          unsubscribes.push(onSnapshot(collection(db, 'admin_audit_logs'), (snapshot) => {
+            if (!snapshot.empty) {
+              const fsLogs: AdminAuditLog[] = [];
+              snapshot.forEach(docSnap => fsLogs.push({ id: docSnap.id, ...docSnap.data() } as AdminAuditLog));
+              fsLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+              setAuditLogs(fsLogs);
+            }
+          }, (err) => logFirestoreWarning(err, OperationType.LIST, 'admin_audit_logs')));
         }
-      }, (err) => logFirestoreWarning(err, OperationType.GET, 'platform_settings/code_of_conduct')));
+
+        // 7b. Code of Conduct
+        unsubscribes.push(onSnapshot(doc(db, 'platform_settings', 'code_of_conduct'), (docSnap) => {
+          if (docSnap.exists()) {
+            const conductData = docSnap.data();
+            if (Array.isArray(conductData?.rules) && conductData.rules.length > 0) {
+              setCodeOfConductRules(conductData.rules);
+            }
+          }
+        }, (err) => logFirestoreWarning(err, OperationType.GET, 'platform_settings/code_of_conduct')));
+      }, 350);
 
       // 8. Work Feed Posts
       unsubscribes.push(onSnapshot(collection(db, 'work_feed_posts'), (snapshot) => {
@@ -1955,6 +1958,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     return () => {
+      isDisposed = true;
+      if (deferredTimer) clearTimeout(deferredTimer);
       unsubscribes.forEach(unsub => unsub());
     };
   }, [firebaseAuthUid, currentUser?.id, currentUser?.role, currentUser?.accountType]);
@@ -2449,7 +2454,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           merged = [...fsTxs, ...ownPending];
         }
         merged.sort((a, b) => new Date(b.createdAt || b.updatedAt || 0).getTime() - new Date(a.createdAt || a.updatedAt || 0).getTime());
-        safeStorageSet(`${LOCAL_STORAGE_KEY}_txs`, JSON.stringify(merged));
         return merged;
       });
     }, (err) => {
@@ -4056,6 +4060,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     needsAdminEmailVerification?: boolean;
     providerDisabled?: boolean;
   }> => {
+    activeCredentialLoginRef.current = true;
     try {
       // Single login method: Angolan phone number (+244 + 9 digits, accepted with or without +244) + password
       const normalizedPhone = normalizePhoneNumber(phoneInput);
@@ -4092,12 +4097,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addCandidate(options.legacyEmail);
       }
 
-      // 2) Privacy-preserving hashed phone_login_index lookup (resolves legacy email OR phone-native accounts)
+      // 2) Privacy-preserving hashed phone_login_index lookup (timeout-bounded so slow networks never stall login)
       let hasIndexedMapping = false;
       if (phoneIndexId) {
         try {
-          const idxSnap = await getDoc(doc(db, 'phone_login_index', phoneIndexId));
-          if (idxSnap.exists()) {
+          const idxSnap = await Promise.race([
+            getDoc(doc(db, 'phone_login_index', phoneIndexId)),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+          ]);
+          if (idxSnap && idxSnap.exists()) {
             const idxData = idxSnap.data() as { authEmail?: string };
             if (idxData?.authEmail) {
               hasIndexedMapping = true;
@@ -4131,7 +4139,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch (authErr: any) {
           const code = authErr?.code || '';
           lastAuthErrorCode = code;
-          // Preserve the first/most informative Firebase error (never let a synthetic fallback hide PASSWORD_LOGIN_DISABLED or wrong-password)
+          // Preserve the first/most informative Firebase error
           if (
             !primaryAuthErrorCode ||
             code === 'auth/operation-not-allowed' ||
@@ -4151,6 +4159,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               success: false,
               message: 'Esta conta foi desativada. Contacte o suporte da J Smart Services (+244 956 011 985).'
             };
+          }
+          if (code === 'auth/network-request-failed' || code === 'auth/operation-not-allowed') {
+            break;
+          }
+          if (hasIndexedMapping && i === 0 && code === 'auth/wrong-password') {
+            break;
           }
         }
       }
@@ -4185,28 +4199,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
-      // 6. Load strictly authorized user/pro/admin documents for this verified UID
+      // 6. Load strictly authorized user/pro documents in parallel (only query admin collections when relevant)
+      const fbEmailLower = (fbUser.email || '').trim().toLowerCase();
+      const shouldQueryAdminDocs = isOfficialAdminLoginPhone || fbEmailLower === OFFICIAL_ADMIN_EMAIL;
       const [userSnap, proSnap, adminSnap, adminPtSnap] = await Promise.allSettled([
         getDoc(doc(db, 'users', fbUser.uid)),
         getDoc(doc(db, 'professionals', fbUser.uid)),
-        getDoc(doc(db, 'admins', fbUser.uid)),
-        getDoc(doc(db, 'administradores', fbUser.uid))
+        shouldQueryAdminDocs ? getDoc(doc(db, 'admins', fbUser.uid)) : Promise.resolve(null),
+        shouldQueryAdminDocs ? getDoc(doc(db, 'administradores', fbUser.uid)) : Promise.resolve(null)
       ]);
 
-      const userDocData = userSnap.status === 'fulfilled' && userSnap.value.exists()
+      const userDocData = userSnap.status === 'fulfilled' && userSnap.value && userSnap.value.exists()
         ? stripSensitiveFields({ id: userSnap.value.id, ...userSnap.value.data() } as User)
         : null;
-      const proDocData = proSnap.status === 'fulfilled' && proSnap.value.exists()
+      const proDocData = proSnap.status === 'fulfilled' && proSnap.value && proSnap.value.exists()
         ? stripSensitiveFields({ id: proSnap.value.id, ...proSnap.value.data() } as ProfessionalProfile)
         : null;
 
-      const fbEmailLower = (fbUser.email || '').trim().toLowerCase();
       const isVerifiedSuperAdmin = Boolean(fbUser.emailVerified && fbEmailLower === OFFICIAL_ADMIN_EMAIL);
       const isOfficialAdminAccount = Boolean(fbEmailLower === OFFICIAL_ADMIN_EMAIL && isOfficialAdminLoginPhone);
       const hasAdminRecord =
         isVerifiedSuperAdmin ||
-        (adminSnap.status === 'fulfilled' && adminSnap.value.exists()) ||
-        (adminPtSnap.status === 'fulfilled' && adminPtSnap.value.exists()) ||
+        Boolean(adminSnap.status === 'fulfilled' && adminSnap.value && adminSnap.value.exists()) ||
+        Boolean(adminPtSnap.status === 'fulfilled' && adminPtSnap.value && adminPtSnap.value.exists()) ||
         userDocData?.role === 'admin' ||
         isOfficialAdminAccount;
 
@@ -4309,7 +4324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             { merge: true }
           ).catch(() => {});
         }
-        if (!(adminSnap.status === 'fulfilled' && adminSnap.value.exists())) {
+        if (!(adminSnap.status === 'fulfilled' && adminSnap.value && adminSnap.value.exists())) {
           setDoc(
             doc(db, 'admins', fbUser.uid),
             {
@@ -4334,14 +4349,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
 
-      setFirebaseAuthUid(fbUser.uid);
       loginUser(finalUser, finalRole);
+      setFirebaseAuthUid(fbUser.uid);
 
       const needsAdminEmailVerification = Boolean(
         finalRole === 'admin' &&
         fbEmailLower === OFFICIAL_ADMIN_EMAIL &&
         !fbUser.emailVerified &&
-        !(adminSnap.status === 'fulfilled' && adminSnap.value.exists())
+        !(adminSnap.status === 'fulfilled' && adminSnap.value && adminSnap.value.exists())
       );
 
       return {
@@ -4353,6 +4368,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch (err: any) {
       logFirestoreWarning(err, OperationType.GET, 'users');
       return { success: false, message: 'Erro ao iniciar sessão. Verifique a sua ligação e tente novamente.' };
+    } finally {
+      activeCredentialLoginRef.current = false;
     }
   };
 
@@ -4362,6 +4379,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     message: string;
     role?: UserRole;
   }> => {
+    activeCredentialLoginRef.current = true;
     try {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
@@ -4456,8 +4474,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      setFirebaseAuthUid(fbUser.uid);
       loginUser(adminProfile, 'admin');
+      setFirebaseAuthUid(fbUser.uid);
       return {
         success: true,
         role: 'admin',
@@ -4475,6 +4493,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, message: 'Este domínio ainda precisa de estar autorizado em Firebase Authentication > Settings > Authorized domains.' };
       }
       return { success: false, message: 'Não foi possível concluir o login Google da administração. Tente novamente.' };
+    } finally {
+      activeCredentialLoginRef.current = false;
     }
   };
 
@@ -5170,6 +5190,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         plainTextReport: ''
       };
     }
+    const { generateLegacyAccountsReadOnlyReport } = await import('../utils/legacyMigrationService');
     return generateLegacyAccountsReadOnlyReport(db);
   };
 
@@ -5200,6 +5221,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
+    const { relinkSingleLegacyAccountSafe } = await import('../utils/legacyMigrationService');
     return relinkSingleLegacyAccountSafe(db, {
       legacyUid: params.legacyUid,
       newAuthUid: params.newAuthUid,
@@ -5247,6 +5269,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
+    const { executeLegacyBatchMigrationSafe } = await import('../utils/legacyMigrationService');
     return executeLegacyBatchMigrationSafe(db, auth, {
       batchNumber: params.batchNumber,
       batchSize,
@@ -5302,6 +5325,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
+    const { executeGlobalSequentialLegacyMigrationSafe } = await import('../utils/legacyMigrationService');
     return executeGlobalSequentialLegacyMigrationSafe(db, auth, {
       batchSize,
       sendPasswordResetEmails: params?.sendPasswordResetEmails !== false,
@@ -5325,6 +5349,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         message: 'Apenas administradores autenticados podem enviar ligações de redefinição a partir do Painel Admin.'
       };
     }
+    const { sendLegacyPasswordResetEmailSafe } = await import('../utils/legacyMigrationService');
     return sendLegacyPasswordResetEmailSafe(auth, email);
   };
 
@@ -5381,10 +5406,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     phone?: string;
     email?: string;
   }) => {
+    const { submitAccountRecoveryRequestPublicSafe } = await import('../utils/accountRecoveryService');
     return submitAccountRecoveryRequestPublicSafe(db, input);
   };
 
   const refreshAccountRecoveryRequestsAsync = async () => {
+    const {
+      isAuthorizedAdminActor,
+      listAccountRecoveryRequestsAdminSafe,
+      listPhoneLoginIndexAdminSafe
+    } = await import('../utils/accountRecoveryService');
     const actor = buildCurrentAdminRecoveryActor();
     if (!isAuthorizedAdminActor(actor)) {
       setAccountRecoveryRequests([]);
@@ -5422,6 +5453,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       matchedAccount?: AccountRecoveryMatchedAccount;
     }
   ) => {
+    const { updateAccountRecoveryStatusAdminSafe, RECOVERY_STATUS_LABELS } = await import('../utils/accountRecoveryService');
     const actor = buildCurrentAdminRecoveryActor();
     const res = await updateAccountRecoveryStatusAdminSafe(db, actor, requestId, status, options);
     if (res.success && res.updatedFields) {
@@ -5444,6 +5476,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     matchedAccount: AccountRecoveryMatchedAccount,
     options?: { adminNotes?: string }
   ) => {
+    const { approveAccountRecoveryAdminSafe, isAuthorizedAdminActor } = await import('../utils/accountRecoveryService');
     const actor = buildCurrentAdminRecoveryActor();
     const res = await approveAccountRecoveryAdminSafe(
       db,
@@ -5475,6 +5508,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const verifyResetLinkCodeAsync = async (oobCode: string) => {
+    const { verifyResetLinkCodeSafe } = await import('../utils/accountRecoveryService');
     return verifyResetLinkCodeSafe(auth, oobCode);
   };
 
@@ -5483,6 +5517,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     newPassword: string,
     confirmPassword: string
   ) => {
+    const { confirmPasswordResetSafe } = await import('../utils/accountRecoveryService');
     const res = await confirmPasswordResetSafe(auth, oobCode, newPassword, confirmPassword);
     if (res.success) {
       setIsLoggedIn(false);

@@ -1,33 +1,69 @@
-import React, { useState, lazy, Suspense } from 'react';
+import React, { useState, useMemo, lazy, Suspense } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/Header';
 import { BottomNav } from './components/BottomNav';
 import { CategoryCard } from './components/CategoryCard';
 import { ProfessionalCard } from './components/ProfessionalCard';
-import { ProfessionalDetailModal } from './components/ProfessionalDetailModal';
-import { NewRequestModal } from './components/NewRequestModal';
 import { RequestCard } from './components/RequestCard';
-import { ChatView } from './components/ChatView';
-import { ReviewModal } from './components/ReviewModal';
-import { ProfileView } from './components/ProfileView';
-import { ProDashboard } from './components/ProDashboard';
-import { WalletView } from './components/WalletView';
-import { SplashScreen } from './components/SplashScreen';
 import { AuthModal } from './components/AuthModal';
-import { SubcategoryModal } from './components/SubcategoryModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
+// Code-split secondary views & modals so the initial boot bundle stays lightweight on 4G mobile
 const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
 );
 const SystemTestSuiteModal = lazy(() =>
   import('./components/SystemTestSuiteModal').then((m) => ({ default: m.SystemTestSuiteModal }))
 );
-import { RulesAndCodeModal } from './components/RulesAndCodeModal';
-import { WorkFeedView } from './components/WorkFeedView';
-import { SubscriptionExpiredModal } from './components/SubscriptionExpiredModal';
-import { BlockedAccountModal } from './components/BlockedAccountModal';
-import { ResetPasswordModal } from './components/ResetPasswordModal';
-import { ErrorBoundary } from './components/ErrorBoundary';
+const WorkFeedView = lazy(() =>
+  import('./components/WorkFeedView').then((m) => ({ default: m.WorkFeedView }))
+);
+const ChatView = lazy(() =>
+  import('./components/ChatView').then((m) => ({ default: m.ChatView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const ProDashboard = lazy(() =>
+  import('./components/ProDashboard').then((m) => ({ default: m.ProDashboard }))
+);
+const WalletView = lazy(() =>
+  import('./components/WalletView').then((m) => ({ default: m.WalletView }))
+);
+const SplashScreen = lazy(() =>
+  import('./components/SplashScreen').then((m) => ({ default: m.SplashScreen }))
+);
+const ProfessionalDetailModal = lazy(() =>
+  import('./components/ProfessionalDetailModal').then((m) => ({ default: m.ProfessionalDetailModal }))
+);
+const NewRequestModal = lazy(() =>
+  import('./components/NewRequestModal').then((m) => ({ default: m.NewRequestModal }))
+);
+const ReviewModal = lazy(() =>
+  import('./components/ReviewModal').then((m) => ({ default: m.ReviewModal }))
+);
+const SubcategoryModal = lazy(() =>
+  import('./components/SubcategoryModal').then((m) => ({ default: m.SubcategoryModal }))
+);
+const RulesAndCodeModal = lazy(() =>
+  import('./components/RulesAndCodeModal').then((m) => ({ default: m.RulesAndCodeModal }))
+);
+const SubscriptionExpiredModal = lazy(() =>
+  import('./components/SubscriptionExpiredModal').then((m) => ({ default: m.SubscriptionExpiredModal }))
+);
+const BlockedAccountModal = lazy(() =>
+  import('./components/BlockedAccountModal').then((m) => ({ default: m.BlockedAccountModal }))
+);
+const ResetPasswordModal = lazy(() =>
+  import('./components/ResetPasswordModal').then((m) => ({ default: m.ResetPasswordModal }))
+);
+
+const TabLoadingFallback = () => (
+  <div className="bg-white p-8 rounded-3xl border border-slate-200 flex flex-col items-center justify-center gap-2.5 text-center">
+    <div className="w-6 h-6 rounded-full border-2 border-emerald-200 border-t-emerald-600 animate-spin" />
+    <span className="text-xs font-bold text-slate-500">A carregar...</span>
+  </div>
+);
 import { ANGOLA_PROVINCES, ProfessionalProfile, ServiceCategory } from './types';
 import { getProPlanStatus } from './utils/planUtils';
 import { OFFICIAL_APP_URL, buildShareUrl, enforceCanonicalDomain } from './config/domain';
@@ -178,72 +214,78 @@ function MainContent() {
     }
   }, [deepLinkProId, professionals, setSelectedPro]);
 
-  // Filter professionals (Capítulo 7 - Sistema de Correspondência + Modo de Disponibilidade)
-  const filteredPros = professionals
-    .filter(pro => {
-      // 1. Must NOT be blocked
-      if (pro.blocked) return false;
+  // Filter professionals (Capítulo 7 - Sistema de Correspondência + Modo de Disponibilidade) — memoized
+  const filteredPros = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const categoryById = q ? new Map<string, ServiceCategory>(categories.map(c => [c.id, c])) : null;
+    return professionals
+      .filter(pro => {
+        // 1. Must NOT be blocked
+        if (pro.blocked) return false;
 
-      // 2. Modo de Disponibilidade (🟢 Disponível vs 🔴 Indisponível)
-      // If pro is marked as 'ocupado' (Indisponível), hide from client search results
-      if (pro.status === 'ocupado') return false;
+        // 2. Modo de Disponibilidade (🟢 Disponível vs 🔴 Indisponível)
+        if (pro.status === 'ocupado') return false;
 
-      // 3. Plano Ativo ou Período Gratuito
-      const planStatus = getProPlanStatus(pro);
-      if (!planStatus.isActive) return false;
+        // 3. Plano Ativo ou Período Gratuito
+        const planStatus = getProPlanStatus(pro);
+        if (!planStatus.isActive) return false;
 
-      // 4. Category match
-      if (selectedCategory && !pro.categories.includes(selectedCategory)) {
-        return false;
-      }
+        // 4. Category match
+        if (selectedCategory && !pro.categories.includes(selectedCategory)) {
+          return false;
+        }
 
-      // 5. Province/Location match
-      if (selectedProvince !== 'Todas' && pro.province !== selectedProvince) {
-        return false;
-      }
+        // 5. Province/Location match
+        if (selectedProvince !== 'Todas' && pro.province !== selectedProvince) {
+          return false;
+        }
 
-      // 6. Search query match
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchName = pro.name.toLowerCase().includes(q);
-        const matchBio = pro.bio.toLowerCase().includes(q);
-        const matchCity = (pro.city || '').toLowerCase().includes(q);
-        const matchCategory = pro.categories.some(catId => {
-          const cat = categories.find(c => c.id === catId);
-          return cat && (
-            cat.name.toLowerCase().includes(q) ||
-            (cat.items && cat.items.some(item => item.toLowerCase().includes(q)))
-          );
-        });
-        if (!matchName && !matchBio && !matchCity && !matchCategory) return false;
-      }
+        // 6. Search query match
+        if (q) {
+          const matchName = pro.name.toLowerCase().includes(q);
+          const matchBio = (pro.bio || '').toLowerCase().includes(q);
+          const matchCity = (pro.city || '').toLowerCase().includes(q);
+          const matchCategory = pro.categories.some(catId => {
+            const cat = categoryById?.get(catId);
+            return cat && (
+              cat.name.toLowerCase().includes(q) ||
+              (cat.items && cat.items.some(item => item.toLowerCase().includes(q)))
+            );
+          });
+          if (!matchName && !matchBio && !matchCity && !matchCategory) return false;
+        }
 
-      return true;
-    })
-    // Sort by highest rating first (Bem avaliados)
-    .sort((a, b) => b.rating - a.rating);
+        return true;
+      })
+      .sort((a, b) => b.rating - a.rating);
+  }, [professionals, selectedCategory, selectedProvince, searchQuery, categories]);
 
-  // Filter requests for 'requests' tab (Organização em 6 estados)
+  // Filter requests for 'requests' tab (Organização em 6 estados) — memoized
   const [requestFilter, setRequestFilter] = useState<'todos' | 'pendentes' | 'aceitos' | 'novamente_disponivel' | 'concluidos' | 'cancelados'>('todos');
 
-  const filteredRequests = requests.filter(req => {
-    // If role is client, show client's requests. If pro, show pro's or unassigned open opportunities.
-    if (userRole === 'cliente') {
-      if (req.clientId !== currentUser.id && currentUser.role !== 'admin') return false;
-    } else if (userRole === 'profissional') {
-      if (req.professionalId !== currentUser.id && req.status !== 'pendente' && req.status !== 'novamente_disponivel' && currentUser.role !== 'admin') return false;
-    }
+  const filteredRequests = useMemo(() => {
+    return requests.filter(req => {
+      if (userRole === 'cliente') {
+        if (req.clientId !== currentUser.id && currentUser.role !== 'admin') return false;
+      } else if (userRole === 'profissional') {
+        if (req.professionalId !== currentUser.id && req.status !== 'pendente' && req.status !== 'novamente_disponivel' && currentUser.role !== 'admin') return false;
+      }
 
-    if (requestFilter === 'pendentes') return req.status === 'pendente';
-    if (requestFilter === 'aceitos') return req.status === 'aceito' || req.status === 'em_progresso';
-    if (requestFilter === 'novamente_disponivel') return req.status === 'novamente_disponivel';
-    if (requestFilter === 'concluidos') return req.status === 'concluido';
-    if (requestFilter === 'cancelados') return req.status === 'cancelado';
-    return true;
-  });
+      if (requestFilter === 'pendentes') return req.status === 'pendente';
+      if (requestFilter === 'aceitos') return req.status === 'aceito' || req.status === 'em_progresso';
+      if (requestFilter === 'novamente_disponivel') return req.status === 'novamente_disponivel';
+      if (requestFilter === 'concluidos') return req.status === 'concluido';
+      if (requestFilter === 'cancelados') return req.status === 'cancelado';
+      return true;
+    });
+  }, [requests, userRole, currentUser.id, currentUser.role, requestFilter]);
 
   if (showSplash) {
-    return <SplashScreen onStart={(role) => { setShowSplash(false); if (role) useApp().switchRole(role); }} />;
+    return (
+      <Suspense fallback={null}>
+        <SplashScreen onStart={(role) => { setShowSplash(false); if (role) switchRole(role); }} />
+      </Suspense>
+    );
   }
 
   const handleOpenNewRequest = (pro?: ProfessionalProfile) => {
@@ -690,7 +732,9 @@ function MainContent() {
 
           {/* VIEW: WORK FEED (📸 FEED DE TRABALHOS) */}
           {activeTab === 'feed' && (
-            <WorkFeedView />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <WorkFeedView />
+            </Suspense>
           )}
 
           {/* VIEW: REQUESTS (PEDIDOS) */}
@@ -772,12 +816,16 @@ function MainContent() {
 
           {/* VIEW: CHAT */}
           {activeTab === 'chat' && (
-            <ChatView />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <ChatView />
+            </Suspense>
           )}
 
           {/* VIEW: PROFILE */}
           {activeTab === 'profile' && (
-            <ProfileView />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <ProfileView />
+            </Suspense>
           )}
 
           {/* VIEW: ADMIN DASHBOARD (PROTECTED ROUTE GUARD) */}
@@ -825,12 +873,16 @@ function MainContent() {
 
           {/* VIEW: PRO DASHBOARD */}
           {activeTab === 'pro_dashboard' && (
-            <ProDashboard />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <ProDashboard />
+            </Suspense>
           )}
 
           {/* VIEW: WALLET */}
           {activeTab === 'wallet' && (
-            <WalletView />
+            <Suspense fallback={<TabLoadingFallback />}>
+              <WalletView />
+            </Suspense>
           )}
 
         </main>
@@ -840,29 +892,35 @@ function MainContent() {
 
         {/* Modals & Overlays */}
         {selectedPro && (
-          <ProfessionalDetailModal 
-            pro={selectedPro}
-            onClose={() => setSelectedPro(null)}
-            onRequestService={() => {
-              const pro = selectedPro;
-              setSelectedPro(null);
-              handleOpenNewRequest(pro);
-            }}
-          />
+          <Suspense fallback={null}>
+            <ProfessionalDetailModal 
+              pro={selectedPro}
+              onClose={() => setSelectedPro(null)}
+              onRequestService={() => {
+                const pro = selectedPro;
+                setSelectedPro(null);
+                handleOpenNewRequest(pro);
+              }}
+            />
+          </Suspense>
         )}
 
         {isNewRequestOpen && (
-          <NewRequestModal 
-            onClose={() => setIsNewRequestOpen(false)}
-            preSelectedPro={preSelectedProForReq}
-            preSelectedCategoryId={selectedCategory}
-          />
+          <Suspense fallback={null}>
+            <NewRequestModal 
+              onClose={() => setIsNewRequestOpen(false)}
+              preSelectedPro={preSelectedProForReq}
+              preSelectedCategoryId={selectedCategory}
+            />
+          </Suspense>
         )}
 
         {isReviewModalOpen && (
-          <ReviewModal 
-            onClose={() => setIsReviewModalOpen(false)}
-          />
+          <Suspense fallback={null}>
+            <ReviewModal 
+              onClose={() => setIsReviewModalOpen(false)}
+            />
+          </Suspense>
         )}
 
         {(!isLoggedIn || showAuthModal) && !resetPasswordOobCode && !isPostHostedRecoveryReturn && (
@@ -871,20 +929,24 @@ function MainContent() {
           />
         )}
 
-        <ResetPasswordModal
-          isOpen={Boolean(resetPasswordOobCode) || isPostHostedRecoveryReturn}
-          oobCode={resetPasswordOobCode}
-          isPostHostedReturn={isPostHostedRecoveryReturn}
-          onClose={() => {
-            setResetPasswordOobCode(null);
-            setIsPostHostedRecoveryReturn(false);
-          }}
-          onGoToPhoneLogin={() => {
-            setResetPasswordOobCode(null);
-            setIsPostHostedRecoveryReturn(false);
-            setShowAuthModal(true);
-          }}
-        />
+        {(Boolean(resetPasswordOobCode) || isPostHostedRecoveryReturn) && (
+          <Suspense fallback={null}>
+            <ResetPasswordModal
+              isOpen={true}
+              oobCode={resetPasswordOobCode}
+              isPostHostedReturn={isPostHostedRecoveryReturn}
+              onClose={() => {
+                setResetPasswordOobCode(null);
+                setIsPostHostedRecoveryReturn(false);
+              }}
+              onGoToPhoneLogin={() => {
+                setResetPasswordOobCode(null);
+                setIsPostHostedRecoveryReturn(false);
+                setShowAuthModal(true);
+              }}
+            />
+          </Suspense>
+        )}
 
         {isTestSuiteOpen && (
           <Suspense fallback={null}>
@@ -895,36 +957,50 @@ function MainContent() {
           </Suspense>
         )}
 
-        <RulesAndCodeModal
-          isOpen={isRulesModalOpen}
-          onClose={() => setIsRulesModalOpen(false)}
-        />
+        {isRulesModalOpen && (
+          <Suspense fallback={null}>
+            <RulesAndCodeModal
+              isOpen={isRulesModalOpen}
+              onClose={() => setIsRulesModalOpen(false)}
+            />
+          </Suspense>
+        )}
 
-        <SubscriptionExpiredModal
-          isOpen={isSubExpiredModalOpen}
-          onClose={() => setIsSubExpiredModalOpen(false)}
-          customMessage={subExpiredCustomMessage}
-        />
+        {isSubExpiredModalOpen && (
+          <Suspense fallback={null}>
+            <SubscriptionExpiredModal
+              isOpen={isSubExpiredModalOpen}
+              onClose={() => setIsSubExpiredModalOpen(false)}
+              customMessage={subExpiredCustomMessage}
+            />
+          </Suspense>
+        )}
 
-        <BlockedAccountModal />
+        {isLoggedIn && (currentUser.blocked === true || (currentUser as any).status === 'bloqueado') && (
+          <Suspense fallback={null}>
+            <BlockedAccountModal />
+          </Suspense>
+        )}
 
         {subModalCategory && (
-          <SubcategoryModal
-            category={subModalCategory}
-            onClose={() => setSubModalCategory(null)}
-            onSelectSubcategory={(subItem) => {
-              setSelectedCategory(subModalCategory.id);
-              setSearchQuery(subItem);
-              setActiveTab('search');
-              setSubModalCategory(null);
-            }}
-            onRequestService={(subItem) => {
-              const cat = subModalCategory;
-              setSelectedCategory(cat.id);
-              setSubModalCategory(null);
-              handleOpenNewRequest();
-            }}
-          />
+          <Suspense fallback={null}>
+            <SubcategoryModal
+              category={subModalCategory}
+              onClose={() => setSubModalCategory(null)}
+              onSelectSubcategory={(subItem) => {
+                setSelectedCategory(subModalCategory.id);
+                setSearchQuery(subItem);
+                setActiveTab('search');
+                setSubModalCategory(null);
+              }}
+              onRequestService={(subItem) => {
+                const cat = subModalCategory;
+                setSelectedCategory(cat.id);
+                setSubModalCategory(null);
+                handleOpenNewRequest();
+              }}
+            />
+          </Suspense>
         )}
 
       </div>

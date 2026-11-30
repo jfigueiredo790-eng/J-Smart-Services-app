@@ -20,7 +20,7 @@ interface ProfessionalCardProps {
   onRequestService: () => void;
 }
 
-export const ProfessionalCard: React.FC<ProfessionalCardProps> = ({ pro, onOpenDetail, onRequestService }) => {
+export const ProfessionalCard: React.FC<ProfessionalCardProps> = React.memo(({ pro, onOpenDetail, onRequestService }) => {
   const { categories, setActiveTab, setActiveChatRequestId, requests, currentUser, switchRole } = useApp();
 
   const proPlan = getProPlanStatus(pro);
@@ -220,4 +220,4 @@ export const ProfessionalCard: React.FC<ProfessionalCardProps> = ({ pro, onOpenD
       </div>
     </div>
   );
-};
+});

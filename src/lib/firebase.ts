@@ -7,10 +7,13 @@ import {
   disableNetwork,
   doc,
   getDocFromServer,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  memoryLocalCache,
   type Firestore,
   type FirestoreSettings
 } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
+import type { FirebaseStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // Initialize Firebase App safely (singleton across reloads)
@@ -19,38 +22,54 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 // Initialize Firebase Auth
 export const auth = getAuth(app);
 
-// Initialize Firestore with forced long-polling in browsers so mobile carrier proxies,
-// Android WebViews, and preview proxies never buffer open WebChannel streams indefinitely
-// (which causes the "Backend didn't respond within 10 seconds" timeout).
+// Initialize Firestore with persistent IndexedDB cache (near-instant repeat opens & fast login)
+// and auto-detect long-polling (fast WebChannel on normal networks, automatic long-polling fallback
+// on restrictive mobile carrier proxies & Android WebViews).
 const dbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
 const isBrowser = typeof window !== 'undefined';
 
 function createFirestoreInstance(): Firestore {
-  const settings: FirestoreSettings = isBrowser
-    ? {
-        experimentalForceLongPolling: true,
-        experimentalLongPollingOptions: {
-          timeoutSeconds: 20
-        },
-        ignoreUndefinedProperties: true
-      }
-    : {
-        ignoreUndefinedProperties: true
-      };
+  const buildSettings = (usePersistentCache: boolean): FirestoreSettings => {
+    if (!isBrowser) {
+      return { ignoreUndefinedProperties: true };
+    }
+    return {
+      experimentalAutoDetectLongPolling: true,
+      experimentalLongPollingOptions: {
+        timeoutSeconds: 20
+      },
+      localCache: usePersistentCache
+        ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+        : memoryLocalCache(),
+      ignoreUndefinedProperties: true
+    };
+  };
 
   try {
     return dbId
-      ? initializeFirestore(app, settings, dbId)
-      : initializeFirestore(app, settings);
+      ? initializeFirestore(app, buildSettings(true), dbId)
+      : initializeFirestore(app, buildSettings(true));
   } catch {
-    return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    try {
+      return dbId
+        ? initializeFirestore(app, buildSettings(false), dbId)
+        : initializeFirestore(app, buildSettings(false));
+    } catch {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
   }
 }
 
 export const db: Firestore = createFirestoreInstance();
 
-// Initialize Firebase Storage
-export const storage = getStorage(app);
+// Lazily initialize Firebase Storage ONLY when a user uploads media/files (keeps boot bundle lean)
+let storageInstancePromise: Promise<FirebaseStorage> | null = null;
+export function getStorageLazy(): Promise<FirebaseStorage> {
+  if (!storageInstancePromise) {
+    storageInstancePromise = import('firebase/storage').then(({ getStorage }) => getStorage(app));
+  }
+  return storageInstancePromise;
+}
 
 // Keep Firestore network state synchronized with real browser online/offline & mobile resume events
 if (isBrowser) {
@@ -120,13 +139,20 @@ export async function testConnection(retryOnTransient = true): Promise<boolean> 
   }
 }
 
-// Defer initial connection probe slightly so browser networking settles cleanly after boot
+// Defer initial connection probe well past boot/login so it never contends with authentication traffic
 if (isBrowser) {
-  setTimeout(() => {
+  const scheduleProbe = () => {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) {
       testConnection().catch(() => {});
     }
-  }, 800);
+  };
+  setTimeout(() => {
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      (window as any).requestIdleCallback(scheduleProbe, { timeout: 5000 });
+    } else {
+      scheduleProbe();
+    }
+  }, 4000);
 }
 
 export default app;

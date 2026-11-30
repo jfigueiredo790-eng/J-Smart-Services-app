@@ -2,6 +2,7 @@ import express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import zlib from "zlib";
 
 const ALLOWED_ORIGINS = new Set<string>([
   "https://jsmartservices.com",
@@ -701,7 +702,7 @@ async function startServer() {
     res.status(404).json({ error: "Endpoint não encontrado." });
   });
 
-  // Vite middleware for development; static dist serving for production (Cloud Run)
+  // Vite middleware for development; compressed static dist serving for production (Cloud Run)
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -710,9 +711,127 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
+    const COMPRESSIBLE_MIME: Record<string, string> = {
+      ".js": "application/javascript; charset=utf-8",
+      ".mjs": "application/javascript; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".html": "text/html; charset=utf-8",
+      ".json": "application/json; charset=utf-8",
+      ".svg": "image/svg+xml; charset=utf-8",
+      ".webmanifest": "application/manifest+json; charset=utf-8",
+      ".txt": "text/plain; charset=utf-8"
+    };
+
+    // Cache compressed static assets in memory (bounded to dist/ files) for sub-ms Cloud Run responses
+    const compressedAssetCache = new Map<string, { br: Buffer; gz: Buffer; rawLen: number; etag: string }>();
+    const resolvedDistRoot = path.resolve(distPath);
+
+    const serveCompressedStaticFile = (
+      req: express.Request,
+      res: express.Response,
+      absFilePath: string,
+      isImmutableAsset: boolean
+    ): boolean => {
+      const ext = path.extname(absFilePath).toLowerCase();
+      const mimeType = COMPRESSIBLE_MIME[ext];
+      if (!mimeType) return false;
+      if (!fs.existsSync(absFilePath) || !fs.statSync(absFilePath).isFile()) return false;
+
+      let entry = compressedAssetCache.get(absFilePath);
+      if (!entry) {
+        const raw = fs.readFileSync(absFilePath);
+        const etag = `"${crypto.createHash("sha1").update(raw).digest("hex").slice(0, 16)}"`;
+        entry = {
+          br: zlib.brotliCompressSync(raw, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 }
+          }),
+          gz: zlib.gzipSync(raw, { level: 6 }),
+          rawLen: raw.length,
+          etag
+        };
+        if (compressedAssetCache.size < 120) {
+          compressedAssetCache.set(absFilePath, entry);
+        }
+      }
+
+      res.setHeader("Content-Type", mimeType);
+      res.setHeader("Vary", "Accept-Encoding");
+      res.setHeader("ETag", entry.etag);
+      res.setHeader(
+        "Cache-Control",
+        isImmutableAsset ? "public, max-age=31536000, immutable" : "no-cache"
+      );
+
+      if (req.headers["if-none-match"] === entry.etag) {
+        res.status(304).end();
+        return true;
+      }
+
+      const acceptEncoding = String(req.headers["accept-encoding"] || "");
+      if (acceptEncoding.includes("br")) {
+        res.setHeader("Content-Encoding", "br");
+        res.setHeader("Content-Length", String(entry.br.length));
+        if (req.method === "HEAD") {
+          res.status(200).end();
+        } else {
+          res.status(200).send(entry.br);
+        }
+        return true;
+      }
+
+      if (acceptEncoding.includes("gzip")) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Length", String(entry.gz.length));
+        if (req.method === "HEAD") {
+          res.status(200).end();
+        } else {
+          res.status(200).send(entry.gz);
+        }
+        return true;
+      }
+
+      return false;
+    };
+
+    app.use((req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") return next();
+      if (req.path.startsWith("/api/")) return next();
+
+      const relPath = req.path === "/" ? "index.html" : req.path.replace(/^\/+/, "");
+      const candidatePath = path.resolve(resolvedDistRoot, relPath);
+      if (!candidatePath.startsWith(resolvedDistRoot + path.sep)) {
+        return next();
+      }
+
+      const isImmutable = req.path.startsWith("/assets/");
+      if (serveCompressedStaticFile(req, res, candidatePath, isImmutable)) {
+        return;
+      }
+      next();
+    });
+
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else if (filePath.endsWith("index.html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          } else {
+            res.setHeader("Cache-Control", "public, max-age=3600");
+          }
+        }
+      })
+    );
+
+    app.get("*", (req, res) => {
+      const indexPath = path.join(resolvedDistRoot, "index.html");
+      if (serveCompressedStaticFile(req, res, indexPath, false)) {
+        return;
+      }
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(indexPath);
     });
   }
 

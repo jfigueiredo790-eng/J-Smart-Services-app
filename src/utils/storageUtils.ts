@@ -124,3 +124,47 @@ export const safeStorageSet = (key: string, value: string): boolean => {
     }
   }
 };
+
+// Debounced / idle storage write scheduler — prevents synchronous JSON.stringify freezes
+// when multiple Firestore snapshots arrive in rapid succession during boot or login.
+const pendingStorageTasks = new Map<string, { timer: ReturnType<typeof setTimeout>; serialize: () => string }>();
+
+export const flushScheduledStorageWrites = (): void => {
+  pendingStorageTasks.forEach((task, key) => {
+    clearTimeout(task.timer);
+    try {
+      safeStorageSet(key, task.serialize());
+    } catch {
+      // ignore serialization failure during unload
+    }
+  });
+  pendingStorageTasks.clear();
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushScheduledStorageWrites);
+}
+
+export const scheduleStorageSet = (key: string, serialize: () => string, delayMs = 600): void => {
+  const existing = pendingStorageTasks.get(key);
+  if (existing) {
+    clearTimeout(existing.timer);
+  }
+  const timer = setTimeout(() => {
+    pendingStorageTasks.delete(key);
+    const run = () => {
+      try {
+        safeStorageSet(key, serialize());
+      } catch {
+        // ignore serialization error
+      }
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      (window as any).requestIdleCallback(run, { timeout: 1500 });
+    } else {
+      run();
+    }
+  }, delayMs);
+  pendingStorageTasks.set(key, { timer, serialize });
+};
+

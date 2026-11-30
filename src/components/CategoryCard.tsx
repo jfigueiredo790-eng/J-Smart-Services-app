@@ -9,7 +9,7 @@ interface CategoryCardProps {
   isSelected?: boolean;
 }
 
-export const CategoryCard: React.FC<CategoryCardProps> = ({ category, onClick, isSelected }) => {
+export const CategoryCard: React.FC<CategoryCardProps> = React.memo(({ category, onClick, isSelected }) => {
   const subCount = category.items?.length || category.subcategories?.length || 0;
 
   return (
@@ -59,5 +59,5 @@ export const CategoryCard: React.FC<CategoryCardProps> = ({ category, onClick, i
       </div>
     </div>
   );
-};
+});
 
