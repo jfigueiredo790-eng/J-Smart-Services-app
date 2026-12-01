@@ -6,7 +6,12 @@ import { CategoryCard } from './components/CategoryCard';
 import { ProfessionalCard } from './components/ProfessionalCard';
 import { RequestCard } from './components/RequestCard';
 import { AuthModal } from './components/AuthModal';
+import { BrandLogo } from './components/BrandLogo';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  shouldShowAuthModal,
+  shouldShowSessionLoadingScreen
+} from './utils/authSessionUtils';
 
 // Code-split secondary views & modals so the initial boot bundle stays lightweight on 4G mobile
 const AdminDashboard = lazy(() =>
@@ -109,6 +114,7 @@ function MainContent() {
     isReviewModalOpen, 
     setIsReviewModalOpen, 
     isMobileFrame,
+    authLoading,
     isLoggedIn,
     isOnline,
     setIsOnline,
@@ -130,6 +136,7 @@ function MainContent() {
   const [deepLinkProId, setDeepLinkProId] = useState<string | null>(null);
   const [resetPasswordOobCode, setResetPasswordOobCode] = useState<string | null>(null);
   const [isPostHostedRecoveryReturn, setIsPostHostedRecoveryReturn] = useState(false);
+  const urlRequestedAuthRef = React.useRef(false);
 
   // Enforce canonical domain (www.jsmartservices.com -> https://jsmartservices.com) and detect shared/deep links
   React.useEffect(() => {
@@ -179,6 +186,7 @@ function MainContent() {
           params.get('reg') === 'true' || 
           hash.includes('register')
         ) {
+          urlRequestedAuthRef.current = true;
           setShowAuthModal(true);
         }
 
@@ -203,6 +211,14 @@ function MainContent() {
       return () => window.removeEventListener('popstate', checkParams);
     }
   }, []);
+
+  // Dismiss URL-triggered auth modal if Firebase confirms an active authenticated session
+  React.useEffect(() => {
+    if (!authLoading && isLoggedIn && urlRequestedAuthRef.current) {
+      urlRequestedAuthRef.current = false;
+      setShowAuthModal(false);
+    }
+  }, [authLoading, isLoggedIn]);
 
   // Open shared professional profile deep link once professionals are loaded
   React.useEffect(() => {
@@ -279,6 +295,35 @@ function MainContent() {
       return true;
     });
   }, [requests, userRole, currentUser.id, currentUser.role, requestFilter]);
+
+  const hasUrlResetFlow =
+    typeof window !== 'undefined' &&
+    (() => {
+      const p = new URLSearchParams(window.location.search);
+      return (p.get('mode') === 'resetPassword' && Boolean(p.get('oobCode'))) || p.get('recoveryReset') === '1';
+    })();
+  const hasResetPasswordFlow = Boolean(resetPasswordOobCode) || isPostHostedRecoveryReturn || hasUrlResetFlow;
+
+  if (shouldShowSessionLoadingScreen({ authLoading, hasResetPasswordFlow })) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label="A verificar sessão J Smart Services"
+        className="min-h-screen bg-slate-950 flex flex-col items-center justify-center px-6 text-center select-none"
+      >
+        <div className="flex flex-col items-center gap-6">
+          <BrandLogo size="lg" showTagline />
+          <div className="flex items-center gap-2.5 text-slate-400">
+            <div className="w-4 h-4 rounded-full border-2 border-emerald-500/25 border-t-emerald-400 animate-spin" />
+            <span className="text-xs font-semibold tracking-wide text-slate-300">
+              A verificar sessão...
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (showSplash) {
     return (
@@ -923,7 +968,12 @@ function MainContent() {
           </Suspense>
         )}
 
-        {(!isLoggedIn || showAuthModal) && !resetPasswordOobCode && !isPostHostedRecoveryReturn && (
+        {shouldShowAuthModal({
+          authLoading,
+          isLoggedIn,
+          showAuthModal,
+          hasResetPasswordFlow
+        }) && (
           <AuthModal 
             onClose={() => setShowAuthModal(false)}
           />

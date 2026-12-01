@@ -703,12 +703,14 @@ async function startServer() {
   });
 
   // Vite middleware for development; compressed static dist serving for production (Cloud Run)
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProduction) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const COMPRESSIBLE_MIME: Record<string, string> = {
@@ -835,12 +837,34 @@ async function startServer() {
     });
   }
 
+  // Fallback error middleware so unexpected request errors return HTTP 500 instead of resetting the TCP socket
+  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    console.error("Unhandled request error:", err);
+    res.status(500).json({ error: "Erro interno temporário no servidor." });
+  });
+
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`J Smart Services Backend running on http://0.0.0.0:${PORT} (env=${process.env.NODE_ENV || "development"})`);
   });
 
+  // Prevent "connection reset by peer" behind nginx / Cloud Run / Go pre-warm proxies
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 30_000;
+
+  let isShuttingDown = false;
   const shutdown = () => {
-    server.close(() => process.exit(0));
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    server.close(() => {
+      Promise.resolve(viteServer?.close())
+        .catch(() => {})
+        .finally(() => process.exit(0));
+    });
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

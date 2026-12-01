@@ -42,6 +42,11 @@ import {
   maskPhoneNumber
 } from '../utils/recoveryUtils';
 import {
+  hasExplicitNavigationTarget,
+  resolvePostAuthDefaultTab,
+  resolveRestoredUserRole
+} from '../utils/authSessionUtils';
+import {
   INVALID_ANGOLA_PHONE_MESSAGE,
   validateStrictAngolaPhone,
   normalizePhoneNumber,
@@ -492,6 +497,7 @@ interface AppContextType {
   canChatInRequest: (req: ServiceRequest | undefined, userId?: string, activeRole?: UserRole) => { allowed: boolean; reason: string };
 
   // Auth state
+  authLoading: boolean;
   isLoggedIn: boolean;
   setIsLoggedIn: (loggedIn: boolean) => void;
   loginUser: (user: User, role: UserRole) => void;
@@ -612,8 +618,10 @@ export const checkProAutoApproval = (pro: Partial<ProfessionalProfile>): { isApp
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const activeCredentialLoginRef = useRef<boolean>(false);
+  const initialAuthResolvedRef = useRef<boolean>(false);
 
   // Load state from local storage safely without plaintext secrets, archived migration copies, or duplicates
   const [professionals, setProfessionals] = useState<ProfessionalProfile[]>(() => {
@@ -688,6 +696,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return CLEAN_GUEST_USER;
   });
+  const currentUserRef = useRef<User>(currentUser);
+  currentUserRef.current = currentUser;
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [isMobileFrame, setIsMobileFrame] = useState<boolean>(true);
@@ -1380,29 +1390,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Firebase Auth listener (zero unverified elevation + skip duplicate work during active login)
+  // Firebase Auth listener (waits for initial session confirmation via authLoading, zero unverified elevation, preserves active sessions)
   useEffect(() => {
+    let isMounted = true;
+
+    const finishInitialAuthCheck = () => {
+      if (!isMounted) return;
+      if (!initialAuthResolvedRef.current) {
+        initialAuthResolvedRef.current = true;
+        setAuthLoading(false);
+      }
+    };
+
+    const applyInitialLandingTab = (role: UserRole) => {
+      const hasUrlTarget = typeof window !== 'undefined'
+        ? hasExplicitNavigationTarget(window.location.search, window.location.hash)
+        : false;
+      const defaultTab = resolvePostAuthDefaultTab(role, hasUrlTarget);
+      if (defaultTab) {
+        setActiveTab(defaultTab);
+      }
+    };
+
+    // Non-destructive safety guard so authLoading can never remain stuck on stalled WebViews
+    const authLoadingFallbackTimer = setTimeout(() => {
+      finishInitialAuthCheck();
+    }, 8000);
+
     const authUnsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!isMounted) return;
+
       if (!fbUser) {
+        clearTimeout(authLoadingFallbackTimer);
         setFirebaseAuthUid(null);
-        setCurrentUser(prev => {
-          if (prev.role === 'admin') {
-            setIsLoggedIn(false);
-            return CLEAN_GUEST_USER;
-          }
-          return prev;
-        });
+        if (!activeCredentialLoginRef.current) {
+          setIsLoggedIn(false);
+          setCurrentUser(CLEAN_GUEST_USER);
+        }
+        finishInitialAuthCheck();
         return;
       }
 
       // Skip redundant Firestore round-trips when loginUserWithCredentialsAsync / loginAdminWithGoogleAsync
       // is already loading and applying this exact user's session in the same tick.
       if (activeCredentialLoginRef.current) {
+        clearTimeout(authLoadingFallbackTimer);
+        finishInitialAuthCheck();
         return;
       }
 
+      const isInitialCheck = !initialAuthResolvedRef.current;
+
       try {
-        const userDoc = await getDoc(doc(db, 'users', fbUser.uid));
+        const userDoc = await Promise.race([
+          getDoc(doc(db, 'users', fbUser.uid)),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('auth-profile-timeout')), 6000)
+          )
+        ]);
+        if (!isMounted) return;
+
         const fbEmailLower = (fbUser.email || '').trim().toLowerCase();
         const isSuperAdminEmail = Boolean(fbUser.emailVerified && fbEmailLower === OFFICIAL_ADMIN_EMAIL);
         let isAdminDoc = false;
@@ -1418,6 +1465,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             (adminDoc.status === 'fulfilled' && adminDoc.value.exists()) ||
             (adminPtDoc.status === 'fulfilled' && adminPtDoc.value.exists());
         }
+
+        if (!isMounted) return;
 
         const syncPhoneIndexSilently = async (rawPhone?: string | null) => {
           const norm = normalizePhoneNumber(rawPhone);
@@ -1457,11 +1506,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return;
           }
           if (!isFictitiousOrInvalidUser(uData)) {
+            const resolvedRole = resolveRestoredUserRole({
+              verifiedAdmin,
+              firestoreRole: uData.role,
+              accountType: uData.accountType,
+              previousUserId: currentUserRef.current?.id,
+              previousRole: currentUserRef.current?.role,
+              uid: fbUser.uid
+            });
+
             setCurrentUser(prev => {
               const merged = stripSensitiveFields({
                 ...prev,
                 ...uData,
-                role: verifiedAdmin ? 'admin' : uData.role,
+                role: resolvedRole,
                 adminSubRole: verifiedAdmin ? (uData.adminSubRole || 'super_admin') : uData.adminSubRole,
                 avatar: uData.avatar || prev.avatar || '',
                 photoURL: uData.photoURL || uData.avatar || prev.photoURL || prev.avatar || ''
@@ -1470,6 +1528,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
             setIsLoggedIn(true);
             setFirebaseAuthUid(fbUser.uid);
+
+            if (isInitialCheck) {
+              applyInitialLandingTab(resolvedRole);
+            }
 
             // Silently sync phone_login_index in background
             const phoneForIndex = uData.phone || (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL ? OFFICIAL_ADMIN_PRIMARY_PHONE_DISPLAY : '');
@@ -1495,19 +1557,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCurrentUser(prev => stripSensitiveFields({ ...prev, ...adminUser }));
           setIsLoggedIn(true);
           setFirebaseAuthUid(fbUser.uid);
+
+          if (isInitialCheck) {
+            applyInitialLandingTab('admin');
+          }
+
           for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
             syncPhoneIndexSilently(`+${adminCanonDigits}`);
           }
         } else {
           setFirebaseAuthUid(fbUser.uid);
+          const cachedUser = currentUserRef.current;
+          if (cachedUser && cachedUser.id === fbUser.uid && !isFictitiousOrInvalidUser(cachedUser)) {
+            setIsLoggedIn(true);
+            if (isInitialCheck) {
+              applyInitialLandingTab(cachedUser.role);
+            }
+          }
         }
       } catch (authErr) {
+        if (!isMounted) return;
+        // Preserve authenticated session on transient offline/timeout errors — never sign out an active user
         setFirebaseAuthUid(fbUser.uid);
+        const cachedUser = currentUserRef.current;
+        if (cachedUser && cachedUser.id === fbUser.uid && !isFictitiousOrInvalidUser(cachedUser)) {
+          setIsLoggedIn(true);
+          if (isInitialCheck) {
+            applyInitialLandingTab(cachedUser.role);
+          }
+        } else {
+          setCurrentUser(prev => {
+            if (prev.id === fbUser.uid && !isFictitiousOrInvalidUser(prev)) {
+              return prev;
+            }
+            return stripSensitiveFields({
+              ...CLEAN_GUEST_USER,
+              id: fbUser.uid,
+              name: fbUser.displayName || 'Utilizador',
+              email: getPublicUserEmail(fbUser.email),
+              avatar: fbUser.photoURL || '',
+              photoURL: fbUser.photoURL || '',
+              role: 'cliente'
+            });
+          });
+          setIsLoggedIn(true);
+          if (isInitialCheck) {
+            applyInitialLandingTab('cliente');
+          }
+        }
         logFirestoreWarning(authErr, OperationType.GET, `users/${fbUser.uid}`);
+      } finally {
+        clearTimeout(authLoadingFallbackTimer);
+        finishInitialAuthCheck();
       }
     });
 
     return () => {
+      isMounted = false;
+      clearTimeout(authLoadingFallbackTimer);
       authUnsub();
     };
   }, []);
@@ -7338,6 +7445,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       lastSyncTimestamp,
       forceSyncWithFirestore,
       refreshWorkFeed,
+      authLoading,
       isLoggedIn,
       setIsLoggedIn,
       loginUser,
