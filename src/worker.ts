@@ -1,3 +1,12 @@
+import {
+  getWorkerAuthBackendMode,
+  handleWorkerPhoneLogin,
+  handleWorkerPhoneRecovery,
+  isStrictWorkerAuthOnly,
+  isWorkerAuthConfigured,
+  type RateLimitKVStore
+} from './utils/workerFirebaseAuth';
+
 export interface Env {
   ASSETS: {
     fetch: typeof fetch;
@@ -8,6 +17,19 @@ export interface Env {
   SMS_PROVIDER_URL?: string;
   SMS_API_KEY?: string;
   SMS_SENDER_ID?: string;
+  // Alternativa 1 (Sem chave JSON permanente): Proxy HMAC-SHA256 para Google Cloud Run com ADC nativo
+  CLOUD_RUN_AUTH_URL?: string;
+  CLOUD_RUN_PROXY_SECRET?: string;
+  // Alternativa 2 (Opcional): Conta de serviço direta via Cloudflare Secrets
+  FIREBASE_SERVICE_ACCOUNT_EMAIL?: string;
+  FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY?: string;
+  FIREBASE_WEB_API_KEY?: string;
+  FIREBASE_PROJECT_ID?: string;
+  FIREBASE_DATABASE_ID?: string;
+  // Ativar ("true") exclusivamente na Fase E para desativar permanentemente o fallback antigo sem nova alteração de código
+  STRICT_WORKER_AUTH_ONLY?: string;
+  // Namespace KV opcional para rate limiting distribuído e bloqueio progressivo entre PoPs/isolados
+  AUTH_RATE_LIMIT_KV?: RateLimitKVStore;
 }
 
 const OFFICIAL_URL = 'https://jsmartservices.com';
@@ -176,9 +198,36 @@ function getSecurityHeaders(request: Request, env: Env): Record<string, string> 
       "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://*.firebasestorage.app https://jsmartservices.com https://www.jsmartservices.com wss://*.firebaseio.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none';",
     'access-control-allow-origin': allowedOrigin,
     'access-control-allow-methods': 'GET, POST, OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Authorization, X-Docs-Token',
+    'access-control-allow-headers': 'Content-Type, Authorization, X-Docs-Token, X-Request-Id',
     'vary': 'Origin'
   };
+}
+
+const MAX_AUTH_JSON_BYTES = 4096;
+
+type ParsedStrictJsonBody =
+  | { ok: true; data: unknown }
+  | { ok: false; errorStatus: number; errorMessage: string };
+
+async function parseStrictJsonBody(request: Request): Promise<ParsedStrictJsonBody> {
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    return { ok: false, errorStatus: 415, errorMessage: 'Content-Type inválido. Utilize application/json.' };
+  }
+  const contentLengthHeader = request.headers.get('content-length');
+  if (contentLengthHeader && Number(contentLengthHeader) > MAX_AUTH_JSON_BYTES) {
+    return { ok: false, errorStatus: 413, errorMessage: 'Pedido demasiado grande.' };
+  }
+  try {
+    const rawText = await request.text();
+    if (rawText.length > MAX_AUTH_JSON_BYTES) {
+      return { ok: false, errorStatus: 413, errorMessage: 'Pedido demasiado grande.' };
+    }
+    const data = rawText ? JSON.parse(rawText) : {};
+    return { ok: true, data };
+  } catch {
+    return { ok: false, errorStatus: 400, errorMessage: 'Corpo JSON inválido.' };
+  }
 }
 
 export default {
@@ -295,6 +344,152 @@ export default {
           headers: { ...secHeaders, 'content-type': 'application/json;charset=UTF-8', 'cache-control': 'no-store' }
         }
       );
+    }
+
+    // 1.1.6 Secure Server-Side Phone + Password Login (Private phone_login_index lookup + Identity Toolkit + Custom Token)
+    if (url.pathname === '/api/v1/auth/login') {
+      if (request.method !== 'POST') {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Método não permitido. Utilize POST.' }),
+          {
+            status: 405,
+            headers: {
+              ...secHeaders,
+              'allow': 'POST, OPTIONS',
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+      const originHeader = request.headers.get('origin');
+      const extraOrigin = env.ALLOWED_ORIGIN?.trim();
+      if (originHeader && !DEFAULT_ALLOWED_ORIGINS.has(originHeader) && (!extraOrigin || originHeader !== extraOrigin)) {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Origem não autorizada.' }),
+          {
+            status: 403,
+            headers: {
+              ...secHeaders,
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+
+      const parsedBody = await parseStrictJsonBody(request);
+      if ('errorStatus' in parsedBody) {
+        return new Response(
+          JSON.stringify({ success: false, message: parsedBody.errorMessage }),
+          {
+            status: parsedBody.errorStatus,
+            headers: {
+              ...secHeaders,
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+
+      const authResult = await handleWorkerPhoneLogin({
+        body: parsedBody.data,
+        clientIp,
+        requestId: request.headers.get('x-request-id') || undefined,
+        env
+      });
+
+      const responseHeaders: Record<string, string> = {
+        ...secHeaders,
+        'content-type': 'application/json;charset=UTF-8',
+        'cache-control': 'no-store',
+        'pragma': 'no-cache'
+      };
+      if (authResult.retryAfterSeconds) {
+        responseHeaders['retry-after'] = String(authResult.retryAfterSeconds);
+      }
+
+      return new Response(JSON.stringify(authResult.body), {
+        status: authResult.status,
+        headers: responseHeaders
+      });
+    }
+
+    // 1.1.7 Secure Server-Side Password Recovery by Phone (Zero Gmail exposure to browser + Anti-Enumeration)
+    if (url.pathname === '/api/v1/auth/recovery/by-phone') {
+      if (request.method !== 'POST') {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Método não permitido. Utilize POST.' }),
+          {
+            status: 405,
+            headers: {
+              ...secHeaders,
+              'allow': 'POST, OPTIONS',
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+      const originHeader = request.headers.get('origin');
+      const extraOrigin = env.ALLOWED_ORIGIN?.trim();
+      if (originHeader && !DEFAULT_ALLOWED_ORIGINS.has(originHeader) && (!extraOrigin || originHeader !== extraOrigin)) {
+        return new Response(
+          JSON.stringify({ success: false, message: 'Origem não autorizada.' }),
+          {
+            status: 403,
+            headers: {
+              ...secHeaders,
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+
+      const parsedBody = await parseStrictJsonBody(request);
+      if ('errorStatus' in parsedBody) {
+        return new Response(
+          JSON.stringify({ success: false, message: parsedBody.errorMessage }),
+          {
+            status: parsedBody.errorStatus,
+            headers: {
+              ...secHeaders,
+              'content-type': 'application/json;charset=UTF-8',
+              'cache-control': 'no-store',
+              'pragma': 'no-cache'
+            }
+          }
+        );
+      }
+
+      const recoveryResult = await handleWorkerPhoneRecovery({
+        body: parsedBody.data,
+        clientIp,
+        requestId: request.headers.get('x-request-id') || undefined,
+        env
+      });
+
+      const responseHeaders: Record<string, string> = {
+        ...secHeaders,
+        'content-type': 'application/json;charset=UTF-8',
+        'cache-control': 'no-store',
+        'pragma': 'no-cache'
+      };
+      if (recoveryResult.retryAfterSeconds) {
+        responseHeaders['retry-after'] = String(recoveryResult.retryAfterSeconds);
+      }
+
+      return new Response(JSON.stringify(recoveryResult.body), {
+        status: recoveryResult.status,
+        headers: responseHeaders
+      });
     }
 
     // 1.2 Phone Password Recovery - Request OTP
@@ -554,6 +749,9 @@ export default {
           emailOptionalOnSignup: true,
           smsVerificationRequiredForLogin: false,
           smsProviderConfigured: getOptionalSmsGatewayConfigWorker(env).configured,
+          workerAuthConfigured: isWorkerAuthConfigured(env),
+          workerAuthBackend: getWorkerAuthBackendMode(env),
+          strictWorkerAuthOnly: isStrictWorkerAuthOnly(env),
           defaultCommissionPercent: 0,
           freeTrialDays: 30,
           proPlanMonthlyPriceKz: 3000,
@@ -573,6 +771,8 @@ export default {
             time: '/api/v1/time',
             config: '/api/v1/config',
             validatePhone: '/api/v1/auth/validate-phone',
+            login: '/api/v1/auth/login',
+            recoveryByPhone: '/api/v1/auth/recovery/by-phone',
             recoveryRequest: '/api/v1/auth/recovery/request',
             recoveryVerify: '/api/v1/auth/recovery/verify'
           }

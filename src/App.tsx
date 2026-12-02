@@ -62,6 +62,12 @@ const BlockedAccountModal = lazy(() =>
 const ResetPasswordModal = lazy(() =>
   import('./components/ResetPasswordModal').then((m) => ({ default: m.ResetPasswordModal }))
 );
+const EmailVerificationPendingView = lazy(() =>
+  import('./components/EmailVerificationPendingView').then((m) => ({ default: m.EmailVerificationPendingView }))
+);
+const EmailVerificationActionModal = lazy(() =>
+  import('./components/EmailVerificationActionModal').then((m) => ({ default: m.EmailVerificationActionModal }))
+);
 
 const TabLoadingFallback = () => (
   <div className="bg-white p-8 rounded-3xl border border-slate-200 flex flex-col items-center justify-center gap-2.5 text-center">
@@ -115,6 +121,7 @@ function MainContent() {
     setIsReviewModalOpen, 
     isMobileFrame,
     authLoading,
+    pendingEmailVerificationUser,
     isLoggedIn,
     isOnline,
     setIsOnline,
@@ -136,6 +143,8 @@ function MainContent() {
   const [deepLinkProId, setDeepLinkProId] = useState<string | null>(null);
   const [resetPasswordOobCode, setResetPasswordOobCode] = useState<string | null>(null);
   const [isPostHostedRecoveryReturn, setIsPostHostedRecoveryReturn] = useState(false);
+  const [verifyEmailOobCode, setVerifyEmailOobCode] = useState<string | null>(null);
+  const [isPostHostedVerifyReturn, setIsPostHostedVerifyReturn] = useState(false);
   const urlRequestedAuthRef = React.useRef(false);
 
   // Enforce canonical domain (www.jsmartservices.com -> https://jsmartservices.com) and detect shared/deep links
@@ -154,8 +163,25 @@ function MainContent() {
         const modeParam = params.get('mode');
         const oobCodeParam = params.get('oobCode');
         const recoveryResetParam = params.get('recoveryReset');
+        const emailVerifiedReturnParam = params.get('emailVerifiedReturn');
 
-        if (modeParam === 'resetPassword' && oobCodeParam) {
+        if (modeParam === 'verifyEmail' && oobCodeParam) {
+          setVerifyEmailOobCode(oobCodeParam);
+          setIsPostHostedVerifyReturn(false);
+          try {
+            window.history.replaceState({}, '', window.location.pathname);
+          } catch {
+            // ignore history restriction
+          }
+        } else if (emailVerifiedReturnParam === '1') {
+          setVerifyEmailOobCode(null);
+          setIsPostHostedVerifyReturn(true);
+          try {
+            window.history.replaceState({}, '', window.location.pathname);
+          } catch {
+            // ignore history restriction
+          }
+        } else if (modeParam === 'resetPassword' && oobCodeParam) {
           setResetPasswordOobCode(oobCodeParam);
           setIsPostHostedRecoveryReturn(false);
           try {
@@ -302,9 +328,17 @@ function MainContent() {
       const p = new URLSearchParams(window.location.search);
       return (p.get('mode') === 'resetPassword' && Boolean(p.get('oobCode'))) || p.get('recoveryReset') === '1';
     })();
+  const hasUrlVerifyFlow =
+    typeof window !== 'undefined' &&
+    (() => {
+      const p = new URLSearchParams(window.location.search);
+      return (p.get('mode') === 'verifyEmail' && Boolean(p.get('oobCode'))) || p.get('emailVerifiedReturn') === '1';
+    })();
   const hasResetPasswordFlow = Boolean(resetPasswordOobCode) || isPostHostedRecoveryReturn || hasUrlResetFlow;
+  const hasVerifyEmailActionFlow = Boolean(verifyEmailOobCode) || isPostHostedVerifyReturn || hasUrlVerifyFlow;
+  const hasPendingEmailVerification = !isLoggedIn && Boolean(pendingEmailVerificationUser);
 
-  if (shouldShowSessionLoadingScreen({ authLoading, hasResetPasswordFlow })) {
+  if (shouldShowSessionLoadingScreen({ authLoading, hasResetPasswordFlow, hasVerifyEmailActionFlow })) {
     return (
       <div
         role="status"
@@ -972,11 +1006,38 @@ function MainContent() {
           authLoading,
           isLoggedIn,
           showAuthModal,
-          hasResetPasswordFlow
+          hasResetPasswordFlow,
+          hasPendingEmailVerification,
+          hasVerifyEmailActionFlow
         }) && (
           <AuthModal 
             onClose={() => setShowAuthModal(false)}
           />
+        )}
+
+        {!authLoading && hasPendingEmailVerification && !hasVerifyEmailActionFlow && (
+          <Suspense fallback={null}>
+            <EmailVerificationPendingView />
+          </Suspense>
+        )}
+
+        {(Boolean(verifyEmailOobCode) || isPostHostedVerifyReturn) && (
+          <Suspense fallback={null}>
+            <EmailVerificationActionModal
+              isOpen={true}
+              oobCode={verifyEmailOobCode}
+              isPostHostedReturn={isPostHostedVerifyReturn}
+              onClose={() => {
+                setVerifyEmailOobCode(null);
+                setIsPostHostedVerifyReturn(false);
+              }}
+              onGoToPhoneLogin={() => {
+                setVerifyEmailOobCode(null);
+                setIsPostHostedVerifyReturn(false);
+                setShowAuthModal(true);
+              }}
+            />
+          </Suspense>
         )}
 
         {(Boolean(resetPasswordOobCode) || isPostHostedRecoveryReturn) && (

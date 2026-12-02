@@ -15,6 +15,7 @@ import {
 } from '../utils/phoneAuthUtils';
 import { UserAvatar } from './UserAvatar';
 import { isWithinChristmasCampaign, POST_CAMPAIGN_TRIAL_DAYS } from '../utils/planUtils';
+import { validatePersonalFullName, validateStrictGmail } from '../utils/gmailRegistrationUtils';
 import { AccountRecoveryModal } from './AccountRecoveryModal';
 import { 
   X, 
@@ -170,9 +171,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
         setIsSubmitting(false);
       }
     } else if (mode === 'register') {
-      // Registration form validations (Phone mandatory in +244XXXXXXXXX format, Email optional)
-      if (!name.trim()) {
-        setAuthError('Por favor preencha o seu Nome Completo.');
+      // Registration form validations (Nome pessoal, Telefone +244XXXXXXXXX e Gmail @gmail.com obrigatórios; sem BI)
+      const nameValidation = validatePersonalFullName(name);
+      if (!nameValidation.valid) {
+        setAuthError(nameValidation.errorMessage || 'Por favor preencha corretamente o seu Nome Completo.');
         return;
       }
       if (!province) {
@@ -185,9 +187,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
         setAuthError(validatedPhone.error || INVALID_ANGOLA_PHONE_MESSAGE);
         return;
       }
-      const optionalEmail = email.trim();
-      if (optionalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(optionalEmail)) {
-        setAuthError('O e-mail opcional introduzido é inválido. Corrija-o ou deixe em branco.');
+      const gmailValidation = validateStrictGmail(email);
+      if (!gmailValidation.valid) {
+        setAuthError(gmailValidation.errorMessage || 'Introduza um endereço Gmail válido terminado em @gmail.com.');
         return;
       }
       if (!password.trim() || password.length < 6) {
@@ -231,8 +233,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
       } : {};
 
       const newUser: Partial<User & ProfessionalProfile> = {
-        name: name.trim(),
-        email: optionalEmail,
+        name: nameValidation.normalizedName,
+        email: gmailValidation.normalizedEmail,
+        emailCanonical: gmailValidation.canonicalEmail,
         phone: validatedPhone.e164,
         phoneE164: validatedPhone.e164,
         gender,
@@ -243,13 +246,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
         documentNumber: '',
         categories: selectedCategories,
         avatar: avatarUrl || '',
-        verified: true,
+        verified: false,
         createdAt: new Date().toISOString(),
         ...proData
       };
 
       setIsSubmitting(true);
-      const emergencyRegTimer = setTimeout(() => setIsSubmitting(false), 9000);
+      const emergencyRegTimer = setTimeout(() => setIsSubmitting(false), 12000);
 
       try {
         const res = await registerUserAsync(newUser, password.trim());
@@ -272,10 +275,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
   if (showRecoveryModal) {
     return (
       <AccountRecoveryModal
-        initialType={recoveryType}
+        isOpen={true}
+        initialMode={recoveryType}
         initialPhone={phone ? buildFullAngolaPhone(phone) : ''}
         onClose={() => setShowRecoveryModal(false)}
-        onSuccessReturnToLogin={(recoveredPhone) => {
+        onReturnToLogin={(recoveredPhone) => {
           setShowRecoveryModal(false);
           setMode('login');
           if (recoveredPhone) {
@@ -470,14 +474,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
                   </div>
                 </div>
 
-                {/* One-time binding helper ONLY shown when an unindexed legacy account needs to associate its old email once */}
-                {showLegacyLinkHelper && (
+                {/* Ligação única de conta antiga criada por e-mail (toggle local sem enumeração de números no servidor) */}
+                {showLegacyLinkHelper ? (
                   <div className="bg-amber-50 border border-amber-200 p-3 rounded-2xl space-y-2">
-                    <div className="flex items-start gap-2 text-[11px] text-amber-900 font-semibold">
-                      <HelpCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                      <span>
-                        Conta antiga criada com e-mail antes desta atualização? Indique o seu e-mail antigo <strong>apenas uma vez</strong> para associá-lo automaticamente ao seu telefone.
-                      </span>
+                    <div className="flex items-start justify-between gap-2 text-[11px] text-amber-900 font-semibold">
+                      <div className="flex items-start gap-2">
+                        <HelpCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          Conta antiga criada com e-mail antes desta atualização? Indique o seu e-mail antigo <strong>apenas uma vez</strong> para associá-lo automaticamente ao seu telefone.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { setShowLegacyLinkHelper(false); setLegacyMigrationEmail(''); }}
+                        className="text-amber-700 hover:text-amber-950 font-bold text-[10px] shrink-0"
+                      >
+                        Ocultar
+                      </button>
                     </div>
                     <input
                       type="email"
@@ -486,6 +499,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
                       placeholder="E-mail da conta antiga (opcional — apenas 1 vez)"
                       className="w-full text-xs p-2.5 rounded-xl border border-amber-300 bg-white font-medium text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                     />
+                  </div>
+                ) : (
+                  <div className="text-center">
+                    <button
+                      type="button"
+                      onClick={() => setShowLegacyLinkHelper(true)}
+                      className="text-[11px] text-slate-500 hover:text-emerald-700 font-semibold transition-colors underline underline-offset-2"
+                    >
+                      Conta antiga criada com e-mail? Associar ao telefone (1 única vez)
+                    </button>
                   </div>
                 )}
 
@@ -762,22 +785,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
                   </div>
                 </div>
 
-                {/* 6. E-mail (OPCIONAL) */}
+                {/* 6. Gmail (OBRIGATÓRIO para confirmação e recuperação — nunca usado para login) */}
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1 flex items-center justify-between">
                     <span className="flex items-center gap-1.5">
-                      <Mail className="w-3.5 h-3.5 text-slate-400" />
-                      <span>E-mail</span>
+                      <Mail className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Gmail *</span>
                     </span>
-                    <span className="text-[10px] text-slate-400 font-medium">(Opcional)</span>
+                    <span className="text-[10px] text-emerald-700 font-extrabold">Obrigatório (@gmail.com)</span>
                   </label>
                   <input 
                     type="email" 
+                    autoComplete="email"
                     value={email} 
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Opcional — pode deixar em branco" 
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (authError) setAuthError('');
+                    }}
+                    placeholder="Ex: joaoalberto23@gmail.com" 
                     className="w-full text-xs p-3 rounded-xl border border-slate-200 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                    required
                   />
+                  <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
+                    Enviaremos um link para confirmar a sua conta. O Gmail serve apenas para verificação e recuperação — o acesso continua a ser feito com o seu <strong>telefone (+244)</strong>.
+                  </p>
                 </div>
 
                 {/* 7. Área de Actuação (Trabalho / Profissão) - Apenas para Profissional ou Conta Dupla */}

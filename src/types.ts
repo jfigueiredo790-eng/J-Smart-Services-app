@@ -44,7 +44,13 @@ export interface User {
   phone: string;
   phoneE164?: string;
   phoneHash?: string;
-  authIdentifierType?: 'phone' | 'legacy_email';
+  emailCanonical?: string;
+  emailHash?: string;
+  emailVerificationRequired?: boolean;
+  emailVerified?: boolean;
+  accountActivationStatus?: 'PENDING_EMAIL_VERIFICATION' | 'ACTIVE';
+  pendingCreatedServerTimestamp?: unknown;
+  authIdentifierType?: 'phone' | 'legacy_email' | 'legacy_migrated' | 'verified_gmail';
   gender?: 'masculino' | 'feminino';
   role: UserRole;
   adminSubRole?: AdminSubRole; // Sub-papeis de administracao

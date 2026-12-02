@@ -3,6 +3,14 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import zlib from "zlib";
+import {
+  getWorkerAuthBackendMode,
+  handleWorkerPhoneLogin,
+  handleWorkerPhoneRecovery,
+  isStrictWorkerAuthOnly,
+  isWorkerAuthConfigured,
+  type WorkerFirebaseAuthEnv
+} from "./src/utils/workerFirebaseAuth.ts";
 
 const ALLOWED_ORIGINS = new Set<string>([
   "https://jsmartservices.com",
@@ -196,7 +204,7 @@ async function startServer() {
     if (origin && ALLOWED_ORIGINS.has(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Docs-Token");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Docs-Token, X-Request-Id");
       res.setHeader("Vary", "Origin");
     }
 
@@ -272,6 +280,51 @@ async function startServer() {
       countryCode: "+244",
       nationalDigits: parsedPhone.national9
     });
+  });
+
+  const getServerFirebaseAuthEnv = (): WorkerFirebaseAuthEnv => ({
+    CLOUD_RUN_AUTH_URL: process.env.CLOUD_RUN_AUTH_URL,
+    CLOUD_RUN_PROXY_SECRET: process.env.CLOUD_RUN_PROXY_SECRET,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: process.env.FIREBASE_SERVICE_ACCOUNT_EMAIL,
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: process.env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY,
+    FIREBASE_WEB_API_KEY: process.env.FIREBASE_WEB_API_KEY || getFirebaseWebApiKeyServer(),
+    FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+    FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID,
+    STRICT_WORKER_AUTH_ONLY: process.env.STRICT_WORKER_AUTH_ONLY
+  });
+
+  // 1.1.6 Secure Server-Side Phone + Password Login (same shared engine as Cloudflare Worker)
+  app.post("/api/v1/auth/login", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const result = await handleWorkerPhoneLogin({
+      body: req.body,
+      clientIp: ip,
+      requestId: req.header("x-request-id") || undefined,
+      env: getServerFirebaseAuthEnv()
+    });
+    if (result.retryAfterSeconds) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  // 1.1.7 Secure Server-Side Phone Password Recovery (same shared engine as Cloudflare Worker)
+  app.post("/api/v1/auth/recovery/by-phone", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    const result = await handleWorkerPhoneRecovery({
+      body: req.body,
+      clientIp: ip,
+      requestId: req.header("x-request-id") || undefined,
+      env: getServerFirebaseAuthEnv()
+    });
+    if (result.retryAfterSeconds) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+    }
+    res.status(result.status).json(result.body);
   });
 
   // 1.2 Phone Password Recovery - Request OTP (server-side scrypt hashed, never exposes OTP to client)
@@ -646,6 +699,9 @@ async function startServer() {
       emailOptionalOnSignup: true,
       smsVerificationRequiredForLogin: false,
       smsProviderConfigured: getOptionalSmsGatewayConfig().configured,
+      workerAuthConfigured: isWorkerAuthConfigured(getServerFirebaseAuthEnv()),
+      workerAuthBackend: getWorkerAuthBackendMode(getServerFirebaseAuthEnv()),
+      strictWorkerAuthOnly: isStrictWorkerAuthOnly(getServerFirebaseAuthEnv()),
       defaultCommissionPercent: 0,
       freeTrialDays: 14,
       proPlanMonthlyPriceKz: 3000,
@@ -665,6 +721,8 @@ async function startServer() {
         time: "/api/v1/time",
         config: "/api/v1/config",
         validatePhone: "/api/v1/auth/validate-phone",
+        login: "/api/v1/auth/login",
+        recoveryByPhone: "/api/v1/auth/recovery/by-phone",
         recoveryRequest: "/api/v1/auth/recovery/request",
         recoveryVerify: "/api/v1/auth/recovery/verify"
       }

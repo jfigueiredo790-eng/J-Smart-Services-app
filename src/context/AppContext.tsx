@@ -81,14 +81,36 @@ import {
   generateLiveDuplicateAuditReportSafe,
   type LiveDuplicateAuditReport
 } from '../utils/userDeduplicationUtils';
+import {
+  canonicalizeGmailForUniqueness,
+  isGmailLikeAddress,
+  isOfficialAdminGmail,
+  buildLegacyEmailUniquenessIndexPayload,
+  validateStrictGmail,
+  validatePersonalFullName,
+  computeEmailIndexId,
+  isNewAccountPendingEmailVerification,
+  needsIdempotentPostVerificationActivation,
+  isOrphanIncompleteRegistrationCandidate,
+  checkVerificationResendAllowance,
+  loadResendCooldownState,
+  saveResendCooldownState,
+  buildEmailVerificationActionCodeSettings,
+  buildPasswordResetContinueUrl,
+  stripProtectedVerificationFieldsFromProfileUpdate,
+  buildPhoneIndexPayloadForProfileChange
+} from '../utils/gmailRegistrationUtils';
 
 const DEFAULT_MIGRATION_BATCH_SIZE = 5;
 import { db, auth } from '../lib/firebase';
 import { 
   createUserWithEmailAndPassword, 
   signInWithEmailAndPassword, 
+  signInWithCustomToken,
   sendPasswordResetEmail,
   sendEmailVerification,
+  applyActionCode,
+  deleteUser,
   GoogleAuthProvider,
   EmailAuthProvider,
   signInWithPopup,
@@ -110,6 +132,7 @@ import {
   query, 
   where, 
   runTransaction,
+  writeBatch,
   serverTimestamp,
   Timestamp
 } from 'firebase/firestore';
@@ -241,8 +264,11 @@ interface AppContextType {
   submitReview: (reviewData: Omit<Review, 'id' | 'date'>) => void;
   verifyProfessional: (proId: string) => Promise<{ success: boolean; message: string }>;
   verifyProExperience: (proId: string, isVerified: boolean) => Promise<{ success: boolean; message: string }>;
-  updateUserProfile: (updated: Partial<User & ProfessionalProfile>) => void;
-  registerUserAsync: (userData: Partial<User & ProfessionalProfile>, password?: string) => Promise<{ success: boolean; message: string }>;
+  updateUserProfile: (
+    updated: Partial<User & ProfessionalProfile>,
+    onResult?: (res: { success: boolean; message?: string }) => void
+  ) => void;
+  registerUserAsync: (userData: Partial<User & ProfessionalProfile>, password?: string) => Promise<{ success: boolean; message: string; pendingEmailVerification?: boolean }>;
   loginUserWithCredentialsAsync: (
     phoneInput: string,
     passInput: string,
@@ -254,8 +280,14 @@ interface AppContextType {
     role?: UserRole;
     suggestLegacyMigration?: boolean;
     needsAdminEmailVerification?: boolean;
+    pendingEmailVerification?: boolean;
     providerDisabled?: boolean;
   }>;
+  checkAndFinalizeEmailVerificationAsync: () => Promise<{ success: boolean; message: string }>;
+  resendVerificationEmailAsync: () => Promise<{ success: boolean; message: string; retryAfterSeconds?: number }>;
+  confirmEmailVerificationCodeAsync: (oobCode: string) => Promise<{ success: boolean; needsPhoneLogin: boolean; message: string }>;
+  requestGmailPasswordResetAsync: (rawGmail: string) => Promise<{ success: boolean; message: string }>;
+  logoutPendingVerificationAsync: () => Promise<void>;
   loginAdminWithGoogleAsync: () => Promise<{
     success: boolean;
     message: string;
@@ -498,6 +530,7 @@ interface AppContextType {
 
   // Auth state
   authLoading: boolean;
+  pendingEmailVerificationUser: User | null;
   isLoggedIn: boolean;
   setIsLoggedIn: (loggedIn: boolean) => void;
   loginUser: (user: User, role: UserRole) => void;
@@ -619,6 +652,7 @@ export const checkProAutoApproval = (pro: Partial<ProfessionalProfile>): { isApp
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [pendingEmailVerificationUser, setPendingEmailVerificationUser] = useState<User | null>(null);
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const activeCredentialLoginRef = useRef<boolean>(false);
   const initialAuthResolvedRef = useRef<boolean>(false);
@@ -1315,6 +1349,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logoutUser = () => {
     signOut(auth).catch(() => {});
+    setPendingEmailVerificationUser(null);
     setFirebaseAuthUid(null);
     setIsLoggedIn(false);
     setCurrentUser(CLEAN_GUEST_USER);
@@ -1422,6 +1457,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (!fbUser) {
         clearTimeout(authLoadingFallbackTimer);
+        setPendingEmailVerificationUser(null);
         setFirebaseAuthUid(null);
         if (!activeCredentialLoginRef.current) {
           setIsLoggedIn(false);
@@ -1431,7 +1467,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      // Skip redundant Firestore round-trips when loginUserWithCredentialsAsync / loginAdminWithGoogleAsync
+      // Skip redundant Firestore round-trips when loginUserWithCredentialsAsync / registerUserAsync / loginAdminWithGoogleAsync
       // is already loading and applying this exact user's session in the same tick.
       if (activeCredentialLoginRef.current) {
         clearTimeout(authLoadingFallbackTimer);
@@ -1487,6 +1523,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ).catch(() => {});
         };
 
+        const syncLegacyEmailIndexSilently = async (rawEmail?: string | null) => {
+          if (!isGmailLikeAddress(rawEmail)) return;
+          const emailIdxId = await computeEmailIndexId(rawEmail || '');
+          if (!emailIdxId) return;
+          setDoc(
+            doc(db, 'email_uniqueness_index', emailIdxId),
+            buildLegacyEmailUniquenessIndexPayload({
+              uid: fbUser.uid,
+              emailVerified: Boolean(fbUser.emailVerified),
+              nowIso: new Date().toISOString()
+            })
+          ).catch(() => {});
+        };
+
         if (userDoc.exists()) {
           const rawData = stripSensitiveFields({ id: userDoc.id, ...userDoc.data() } as User);
           const uData: User = {
@@ -1500,11 +1550,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           if (uData.isDeleted === true || uData.status === 'deleted') {
             await signOut(auth).catch(() => {});
+            setPendingEmailVerificationUser(null);
             setFirebaseAuthUid(null);
             setIsLoggedIn(false);
             setCurrentUser(CLEAN_GUEST_USER);
             return;
           }
+
+          // Separação rigorosa: novas contas com emailVerificationRequired === true
+          // Contas antigas (sem emailVerificationRequired === true) NUNCA entram neste bloco!
+          if (!verifiedAdmin && uData.emailVerificationRequired === true) {
+            if (!fbUser.emailVerified) {
+              try {
+                await fbUser.reload();
+                if (fbUser.emailVerified) {
+                  await fbUser.getIdToken(true);
+                }
+              } catch {
+                // Keep fail-closed state if offline
+              }
+            }
+            if (!isMounted) return;
+
+            if (isNewAccountPendingEmailVerification(uData, Boolean(fbUser.emailVerified))) {
+              setPendingEmailVerificationUser(uData);
+              setIsLoggedIn(false);
+              setFirebaseAuthUid(null);
+              return;
+            }
+
+            if (needsIdempotentPostVerificationActivation(uData, Boolean(fbUser.emailVerified))) {
+              const activatedUser = await finalizeVerifiedAccountActivationIfNeeded(fbUser, uData, null);
+              if (activatedUser) {
+                uData.emailVerified = true;
+                uData.accountActivationStatus = 'ACTIVE';
+                uData.verified = true;
+              }
+            }
+          }
+
           if (!isFictitiousOrInvalidUser(uData)) {
             const resolvedRole = resolveRestoredUserRole({
               verifiedAdmin,
@@ -1515,6 +1599,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               uid: fbUser.uid
             });
 
+            setPendingEmailVerificationUser(null);
             setCurrentUser(prev => {
               const merged = stripSensitiveFields({
                 ...prev,
@@ -1533,14 +1618,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               applyInitialLandingTab(resolvedRole);
             }
 
-            // Silently sync phone_login_index in background
-            const phoneForIndex = uData.phone || (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL ? OFFICIAL_ADMIN_PRIMARY_PHONE_DISPLAY : '');
-            if (phoneForIndex) {
-              syncPhoneIndexSilently(phoneForIndex);
-            }
-            if (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL) {
-              for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
-                syncPhoneIndexSilently(`+${adminCanonDigits}`);
+            // Silently sync phone_login_index & email_uniqueness_index ONLY for legacy accounts
+            // (never overwrite verified_gmail schema, never modify users/{uid})
+            if (uData.emailVerificationRequired !== true && uData.authIdentifierType !== 'verified_gmail') {
+              const phoneForIndex = uData.phone || (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL ? OFFICIAL_ADMIN_PRIMARY_PHONE_DISPLAY : '');
+              if (phoneForIndex) {
+                syncPhoneIndexSilently(phoneForIndex);
+              }
+              const legacyGmail = getPublicUserEmail(uData.email || fbUser.email);
+              if (legacyGmail) {
+                syncLegacyEmailIndexSilently(legacyGmail);
+              }
+              if (verifiedAdmin && fbEmailLower === OFFICIAL_ADMIN_EMAIL) {
+                for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
+                  syncPhoneIndexSilently(`+${adminCanonDigits}`);
+                }
+                syncLegacyEmailIndexSilently(OFFICIAL_ADMIN_EMAIL);
               }
             }
           }
@@ -1554,6 +1647,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             role: 'admin' as UserRole,
             adminSubRole: 'super_admin' as AdminSubRole
           });
+          setPendingEmailVerificationUser(null);
           setCurrentUser(prev => stripSensitiveFields({ ...prev, ...adminUser }));
           setIsLoggedIn(true);
           setFirebaseAuthUid(fbUser.uid);
@@ -1565,7 +1659,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
             syncPhoneIndexSilently(`+${adminCanonDigits}`);
           }
+          syncLegacyEmailIndexSilently(fbUser.email || OFFICIAL_ADMIN_EMAIL);
         } else {
+          // Verificar se é conta órfã resultante de dupla falha no registo (Auth criado, writeBatch + deleteUser falharam)
+          let hasProDoc = false;
+          try {
+            const proCheckSnap = await getDoc(doc(db, 'professionals', fbUser.uid));
+            hasProDoc = proCheckSnap.exists();
+          } catch {
+            hasProDoc = false;
+          }
+          if (!isMounted) return;
+
+          if (
+            isOrphanIncompleteRegistrationCandidate({
+              fbEmail: fbUser.email,
+              fbEmailVerified: Boolean(fbUser.emailVerified),
+              hasUserDoc: false,
+              hasProDoc,
+              isAdmin: false
+            })
+          ) {
+            try {
+              await deleteUser(fbUser);
+            } catch {
+              await signOut(auth).catch(() => {});
+            }
+            setPendingEmailVerificationUser(null);
+            setFirebaseAuthUid(null);
+            setIsLoggedIn(false);
+            setCurrentUser(CLEAN_GUEST_USER);
+            return;
+          }
+
           setFirebaseAuthUid(fbUser.uid);
           const cachedUser = currentUserRef.current;
           if (cachedUser && cachedUser.id === fbUser.uid && !isFictitiousOrInvalidUser(cachedUser)) {
@@ -3753,16 +3879,513 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  /**
+   * Ativação idempotente de uma nova conta após confirmação do Gmail no Firebase Auth
+   * (funciona no mesmo dispositivo após reload, noutro dispositivo após primeiro login por telefone,
+   * ou em onAuthStateChanged — sem nunca duplicar perfis nem reiniciar benefícios).
+   */
+  const finalizeVerifiedAccountActivationIfNeeded = async (
+    fbUser: any,
+    userDocData: User | null,
+    proDocData: ProfessionalProfile | null
+  ): Promise<User | null> => {
+    if (!fbUser || !fbUser.emailVerified || !userDocData) return userDocData;
+    if (!needsIdempotentPostVerificationActivation(userDocData, Boolean(fbUser.emailVerified))) {
+      return userDocData;
+    }
+
+    try {
+      // Atualiza o JWT local para que as Firestore Rules recebam request.auth.token.email_verified == true
+      await fbUser.getIdToken(true);
+    } catch {
+      // Prossegue com o token atual caso esteja a sincronizar
+    }
+
+    const uid: string = fbUser.uid;
+    const nowIso = new Date().toISOString();
+    const isProCapable =
+      userDocData.role === 'profissional' ||
+      userDocData.accountType === 'profissional' ||
+      userDocData.accountType === 'duplo' ||
+      Boolean(proDocData);
+
+    let resolvedProDoc: ProfessionalProfile | null = proDocData;
+    if (isProCapable && !resolvedProDoc) {
+      try {
+        const proSnap = await getDoc(doc(db, 'professionals', uid));
+        if (proSnap.exists()) {
+          resolvedProDoc = stripSensitiveFields({ id: proSnap.id, ...proSnap.data() } as ProfessionalProfile);
+        }
+      } catch {
+        // Ignora erro transitório na leitura do perfil profissional
+      }
+    }
+
+    const phoneIndexId = userDocData.phoneHash || (await computePhoneIndexId(userDocData.phoneE164 || userDocData.phone));
+    const emailIndexId =
+      userDocData.emailHash ||
+      (userDocData.emailCanonical || userDocData.email
+        ? await computeEmailIndexId(userDocData.emailCanonical || userDocData.email)
+        : null);
+
+    let existingPublicPro = false;
+    if (isProCapable) {
+      try {
+        const pubSnap = await getDoc(doc(db, 'professionals_public', uid));
+        existingPublicPro = pubSnap.exists();
+      } catch {
+        existingPublicPro = false;
+      }
+    }
+
+    // Verifica trial_claims ANTES do batch de ativação para impedir duplicação do período gratuito
+    // (ex.: conta anterior eliminada com mesmo telefone/Gmail). Só revoga — nunca alarga.
+    let alreadyUsedTrial = false;
+    const trialClaimPlan: Array<{ claimId: string; alreadyExists: boolean }> = [];
+    if (isProCapable && !existingPublicPro && resolvedProDoc) {
+      const normalizedPhone = normalizePhoneNumber(userDocData.phoneE164 || userDocData.phone);
+      const claimInputs: Array<{ prefix: 'phone' | 'email' | 'uid'; value: string }> = [];
+      if (normalizedPhone.isValid && normalizedPhone.digits.length >= 9) {
+        claimInputs.push({ prefix: 'phone', value: normalizedPhone.digits.slice(-9) });
+      }
+      if (userDocData.emailCanonical || userDocData.email) {
+        claimInputs.push({ prefix: 'email', value: (userDocData.emailCanonical || userDocData.email).toLowerCase() });
+      }
+      claimInputs.push({ prefix: 'uid', value: uid });
+
+      for (const item of claimInputs) {
+        try {
+          const digest = await computeSha256Hex(`${item.prefix}:${item.value}`);
+          if (!digest) continue;
+          const claimId = `${item.prefix}_${digest}`;
+          const existingClaim = await getDoc(doc(db, 'trial_claims', claimId));
+          if (existingClaim.exists()) {
+            const claimedBy = existingClaim.data()?.claimedBy;
+            if ((item.prefix === 'phone' || item.prefix === 'email') && claimedBy && claimedBy !== uid) {
+              alreadyUsedTrial = true;
+            }
+            trialClaimPlan.push({ claimId, alreadyExists: true });
+          } else {
+            trialClaimPlan.push({ claimId, alreadyExists: false });
+          }
+        } catch {
+          // Mantém fluxo resiliente a falhas transitórias de rede na leitura de trial_claims
+        }
+      }
+    }
+
+    const christmasCampaignEligiblePersisted =
+      Boolean(resolvedProDoc?.christmasCampaignEligible) || Boolean(userDocData.christmasCampaignEligible);
+    const shouldRevokeDuplicateTrial =
+      alreadyUsedTrial &&
+      userDocData.emailVerificationRequired === true &&
+      userDocData.accountActivationStatus === 'PENDING_EMAIL_VERIFICATION';
+    const trialRevocationPatch: Record<string, any> = shouldRevokeDuplicateTrial
+      ? {
+          trialDurationDays: 0,
+          freeTrialConsumed: true,
+          trialEndsAt: nowIso,
+          ...(!christmasCampaignEligiblePersisted || !isWithinChristmasCampaign()
+            ? { subscriptionStatus: 'EXPIRED' }
+            : {})
+        }
+      : {};
+
+    const batch = writeBatch(db);
+
+    batch.set(
+      doc(db, 'users', uid),
+      {
+        emailVerified: true,
+        accountActivationStatus: 'ACTIVE',
+        verified: true,
+        ...trialRevocationPatch,
+        updatedAt: nowIso
+      },
+      { merge: true }
+    );
+
+    if (phoneIndexId) {
+      try {
+        const phoneIdxSnap = await getDoc(doc(db, 'phone_login_index', phoneIndexId));
+        if (phoneIdxSnap.exists() && phoneIdxSnap.data()?.uid === uid) {
+          batch.set(
+            doc(db, 'phone_login_index', phoneIndexId),
+            {
+              verificationState: 'verified',
+              updatedAt: nowIso
+            },
+            { merge: true }
+          );
+        }
+      } catch {
+        // Mantém operação segura
+      }
+    }
+
+    if (emailIndexId) {
+      try {
+        const emailIdxSnap = await getDoc(doc(db, 'email_uniqueness_index', emailIndexId));
+        if (emailIdxSnap.exists() && emailIdxSnap.data()?.uid === uid) {
+          batch.set(
+            doc(db, 'email_uniqueness_index', emailIndexId),
+            {
+              verificationState: 'verified',
+              updatedAt: nowIso
+            },
+            { merge: true }
+          );
+        }
+      } catch {
+        // Mantém operação segura
+      }
+    }
+
+    let finalEffectiveTrialDays = resolvedProDoc?.trialDurationDays ?? POST_CAMPAIGN_TRIAL_DAYS;
+    let finalEffectiveTrialEndsAt = resolvedProDoc?.trialEndsAt || nowIso;
+
+    if (isProCapable && resolvedProDoc) {
+      const activatedPro: ProfessionalProfile = stripSensitiveFields({
+        ...resolvedProDoc,
+        emailVerified: true,
+        accountActivationStatus: 'ACTIVE',
+        verified: true,
+        documentsVerified: true,
+        ...trialRevocationPatch,
+        updatedAt: nowIso
+      });
+      finalEffectiveTrialDays = activatedPro.trialDurationDays ?? finalEffectiveTrialDays;
+      finalEffectiveTrialEndsAt = activatedPro.trialEndsAt || finalEffectiveTrialEndsAt;
+
+      batch.set(
+        doc(db, 'professionals', uid),
+        {
+          emailVerified: true,
+          accountActivationStatus: 'ACTIVE',
+          verified: true,
+          documentsVerified: true,
+          ...trialRevocationPatch,
+          updatedAt: nowIso
+        },
+        { merge: true }
+      );
+
+      if (!existingPublicPro) {
+        batch.set(doc(db, 'professionals_public', uid), toPublicProData(activatedPro), { merge: true });
+      }
+
+      setProfessionals(prev => {
+        const exists = prev.some(p => p.id === uid);
+        return exists ? prev.map(p => (p.id === uid ? { ...p, ...activatedPro } : p)) : [activatedPro, ...prev];
+      });
+    }
+
+    await batch.commit();
+
+    // Regista apenas os trial_claims em falta de forma idempotente (nunca sobrescreve registos existentes)
+    if (isProCapable && !existingPublicPro && resolvedProDoc && trialClaimPlan.length > 0) {
+      for (const claim of trialClaimPlan) {
+        if (claim.alreadyExists) continue;
+        try {
+          await setDoc(doc(db, 'trial_claims', claim.claimId), {
+            claimedBy: uid,
+            trialDurationDays: finalEffectiveTrialDays,
+            christmasCampaignClaimed: christmasCampaignEligiblePersisted,
+            trialEndsAt: finalEffectiveTrialEndsAt,
+            createdAt: serverTimestamp()
+          });
+        } catch {
+          // Idempotência: se já existe ou falhou parcialmente, não bloqueia ativação da conta
+        }
+      }
+    }
+
+    return stripSensitiveFields({
+      ...userDocData,
+      emailVerified: true,
+      accountActivationStatus: 'ACTIVE',
+      verified: true,
+      ...trialRevocationPatch,
+      updatedAt: nowIso
+    });
+  };
+
+  const checkAndFinalizeEmailVerificationAsync = async (): Promise<{ success: boolean; message: string }> => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      setPendingEmailVerificationUser(null);
+      return {
+        success: false,
+        message: 'A sua sessão expirou. Inicie sessão com o seu número de telefone (+244) e palavra-passe.'
+      };
+    }
+
+    try {
+      await fbUser.reload();
+      if (!fbUser.emailVerified) {
+        return {
+          success: false,
+          message: 'Ainda não detetámos a confirmação do seu Gmail. Abra o link enviado (verifique também Spam/Promoções) e tente novamente.'
+        };
+      }
+
+      await fbUser.getIdToken(true);
+      const [userSnap, proSnap] = await Promise.allSettled([
+        getDoc(doc(db, 'users', fbUser.uid)),
+        getDoc(doc(db, 'professionals', fbUser.uid))
+      ]);
+      const userDocData =
+        userSnap.status === 'fulfilled' && userSnap.value.exists()
+          ? stripSensitiveFields({ id: userSnap.value.id, ...userSnap.value.data() } as User)
+          : pendingEmailVerificationUser;
+      const proDocData =
+        proSnap.status === 'fulfilled' && proSnap.value.exists()
+          ? stripSensitiveFields({ id: proSnap.value.id, ...proSnap.value.data() } as ProfessionalProfile)
+          : null;
+
+      if (!userDocData) {
+        return {
+          success: false,
+          message: 'Não foi possível localizar o perfil da conta. Tente iniciar sessão com o seu telefone.'
+        };
+      }
+
+      const activated = await finalizeVerifiedAccountActivationIfNeeded(fbUser, userDocData, proDocData);
+      const finalUser = activated || userDocData;
+      const finalRole: UserRole =
+        finalUser.role === 'profissional' || finalUser.accountType === 'profissional' ? 'profissional' : 'cliente';
+
+      setPendingEmailVerificationUser(null);
+      loginUser(finalUser, finalRole);
+      setFirebaseAuthUid(fbUser.uid);
+
+      return {
+        success: true,
+        message: 'Gmail confirmado com sucesso! A sua conta está agora ativa.'
+      };
+    } catch (err) {
+      logFirestoreWarning(err, OperationType.UPDATE, `users/${fbUser.uid}`);
+      return {
+        success: false,
+        message: 'Não foi possível concluir a ativação neste momento. Verifique a ligação à internet e tente novamente.'
+      };
+    }
+  };
+
+  const resendVerificationEmailAsync = async (): Promise<{
+    success: boolean;
+    message: string;
+    retryAfterSeconds?: number;
+  }> => {
+    const fbUser = auth.currentUser;
+    if (!fbUser) {
+      return {
+        success: false,
+        message: 'Inicie sessão com o seu número de telefone (+244) e palavra-passe para reenviar o link de confirmação.'
+      };
+    }
+
+    const currentState = loadResendCooldownState(fbUser.uid);
+    const allowance = checkVerificationResendAllowance(currentState, Date.now());
+    if (!allowance.allowed) {
+      return {
+        success: false,
+        retryAfterSeconds: allowance.retryAfterSeconds,
+        message:
+          allowance.reason === 'HOURLY_LIMIT_REACHED'
+            ? 'Atingiu o limite de 5 reenvios por hora. Aguarde antes de pedir um novo link e verifique a pasta de Spam.'
+            : `Por segurança, aguarde ${allowance.retryAfterSeconds} segundos antes de reenviar o link.`
+      };
+    }
+
+    try {
+      await sendEmailVerification(fbUser, buildEmailVerificationActionCodeSettings());
+      saveResendCooldownState(fbUser.uid, allowance.nextState);
+      return {
+        success: true,
+        retryAfterSeconds: 60,
+        message: 'Enviámos um novo link de confirmação para o seu Gmail. Verifique a caixa de entrada e Spam.'
+      };
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/invalid-continue-uri' || code === 'auth/unauthorized-continue-uri') {
+        try {
+          await sendEmailVerification(fbUser);
+          saveResendCooldownState(fbUser.uid, allowance.nextState);
+          return {
+            success: true,
+            retryAfterSeconds: 60,
+            message: 'Enviámos um novo link de confirmação para o seu Gmail. Verifique a caixa de entrada e Spam.'
+          };
+        } catch (fallbackErr: any) {
+          if (fallbackErr?.code === 'auth/too-many-requests') {
+            return {
+              success: false,
+              retryAfterSeconds: 120,
+              message: 'Foram feitos demasiados pedidos seguidos. Aguarde alguns minutos e tente novamente.'
+            };
+          }
+        }
+      }
+      if (code === 'auth/too-many-requests') {
+        return {
+          success: false,
+          retryAfterSeconds: 120,
+          message: 'Foram feitos demasiados pedidos seguidos. Aguarde alguns minutos e tente novamente.'
+        };
+      }
+      return {
+        success: false,
+        message: 'Não foi possível reenviar o link agora. Verifique a sua ligação à internet e tente novamente.'
+      };
+    }
+  };
+
+  const confirmEmailVerificationCodeAsync = async (
+    oobCode: string
+  ): Promise<{ success: boolean; needsPhoneLogin: boolean; message: string }> => {
+    const cleanCode = (oobCode || '').trim();
+    if (!cleanCode) {
+      return {
+        success: false,
+        needsPhoneLogin: true,
+        message: 'Código de confirmação em falta ou inválido.'
+      };
+    }
+
+    try {
+      // Funciona tanto no mesmo dispositivo (autenticado) como NOUTRO DISPOSITIVO sem sessão autenticada!
+      await applyActionCode(auth, cleanCode);
+
+      if (auth.currentUser) {
+        const activation = await checkAndFinalizeEmailVerificationAsync();
+        if (activation.success) {
+          return {
+            success: true,
+            needsPhoneLogin: false,
+            message: 'Gmail confirmado e conta ativada com sucesso! Já pode utilizar a J Smart Services.'
+          };
+        }
+      }
+
+      return {
+        success: true,
+        needsPhoneLogin: true,
+        message:
+          'O seu Gmail foi confirmado com sucesso! Agora inicie sessão com o seu número de telefone (+244) e palavra-passe para abrir a sua conta.'
+      };
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/expired-action-code') {
+        return {
+          success: false,
+          needsPhoneLogin: true,
+          message:
+            'Este link de confirmação expirou. Inicie sessão com o seu número de telefone (+244) e palavra-passe para solicitar um novo link.'
+        };
+      }
+      if (code === 'auth/invalid-action-code') {
+        return {
+          success: false,
+          needsPhoneLogin: true,
+          message:
+            'Este link já foi utilizado ou é inválido. Se já confirmou o Gmail, entre diretamente com o seu número de telefone (+244) e palavra-passe.'
+        };
+      }
+      return {
+        success: false,
+        needsPhoneLogin: true,
+        message: 'Não foi possível validar o link de confirmação. Verifique a ligação ou tente entrar com o seu telefone (+244).'
+      };
+    }
+  };
+
+  const requestGmailPasswordResetAsync = async (
+    rawGmail: string
+  ): Promise<{ success: boolean; message: string }> => {
+    const genericSafeMessage =
+      'Se existir uma conta associada a este Gmail, enviámos um link para redefinir a palavra-passe. Após redefinir, volte a iniciar sessão exclusivamente com o seu número de telefone (+244) e a nova palavra-passe.';
+
+    const check = validateStrictGmail(rawGmail);
+    if (!check.valid) {
+      return {
+        success: false,
+        message: check.errorMessage || 'Introduza um endereço Gmail válido terminado em @gmail.com.'
+      };
+    }
+
+    const handleResetError = (err: any): { success: boolean; message: string } => {
+      const code = err?.code || '';
+      // Anti-enumeração: nunca revelar se o Gmail existe ou não existe no Firebase Auth
+      if (code === 'auth/user-not-found' || code === 'auth/invalid-email') {
+        return { success: true, message: genericSafeMessage };
+      }
+      if (code === 'auth/too-many-requests') {
+        return {
+          success: false,
+          message: 'Demasiados pedidos de recuperação seguidos. Aguarde alguns minutos e tente novamente.'
+        };
+      }
+      if (code === 'auth/network-request-failed') {
+        return {
+          success: false,
+          message: 'Sem ligação à internet. Verifique a sua ligação e tente novamente.'
+        };
+      }
+      return {
+        success: false,
+        message: 'Não foi possível enviar o link de recuperação neste momento. Tente novamente ou contacte o suporte.'
+      };
+    };
+
+    try {
+      await sendPasswordResetEmail(auth, check.normalizedEmail, {
+        url: buildPasswordResetContinueUrl(),
+        handleCodeInApp: false
+      });
+      return { success: true, message: genericSafeMessage };
+    } catch (err: any) {
+      const code = err?.code || '';
+      // Fallback controlado caso o domínio de retorno não esteja ainda autorizado no Firebase Console
+      if (code === 'auth/invalid-continue-uri' || code === 'auth/unauthorized-continue-uri') {
+        try {
+          await sendPasswordResetEmail(auth, check.normalizedEmail);
+          return { success: true, message: genericSafeMessage };
+        } catch (fallbackErr: any) {
+          return handleResetError(fallbackErr);
+        }
+      }
+      return handleResetError(err);
+    }
+  };
+
+  const logoutPendingVerificationAsync = async (): Promise<void> => {
+    await signOut(auth).catch(() => {});
+    setPendingEmailVerificationUser(null);
+    setFirebaseAuthUid(null);
+    setIsLoggedIn(false);
+    setCurrentUser(CLEAN_GUEST_USER);
+  };
+
   const registerUserAsync = async (
     userData: Partial<User & ProfessionalProfile>,
     password?: string
-  ): Promise<{ success: boolean; message: string }> => {
+  ): Promise<{ success: boolean; message: string; pendingEmailVerification?: boolean }> => {
+    activeCredentialLoginRef.current = true;
     try {
       // Strictly disallow self-assigning admin role on registration
       const requestedRole: UserRole =
         (userData.accountType === 'profissional' || userData.role === 'profissional')
           ? 'profissional'
           : 'cliente';
+
+      const nameValidation = validatePersonalFullName(userData.name);
+      if (!nameValidation.valid) {
+        return {
+          success: false,
+          message: nameValidation.errorMessage || 'Por favor preencha o seu Nome Completo pessoal.'
+        };
+      }
 
       const normalizedPhone = validateStrictAngolaPhone(userData.phone || userData.phoneE164);
       if (!normalizedPhone.isValid) {
@@ -3802,14 +4425,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
-      const rawOptionalEmail = (userData.email || '').trim();
-      if (rawOptionalEmail && !isValidLoginEmail(rawOptionalEmail)) {
+      // Gmail estritamente obrigatório (@gmail.com) para NOVOS registos (nunca usado para login)
+      const gmailValidation = validateStrictGmail(userData.email);
+      if (!gmailValidation.valid) {
         return {
           success: false,
-          message: 'O endereço de e-mail opcional introduzido é inválido. Corrija-o ou deixe o campo em branco.'
+          message: gmailValidation.errorMessage || 'O endereço Gmail (@gmail.com) é obrigatório para novas contas.'
         };
       }
-      const cleanOptionalEmail = rawOptionalEmail.toLowerCase();
+
+      // Proteger o Gmail oficial da Administração contra registo duplicado (incluindo variantes de pontos/maiúsculas)
+      if (isOfficialAdminGmail(gmailValidation.canonicalEmail)) {
+        return {
+          success: false,
+          message: 'Este endereço Gmail já está registado noutra conta. Utilize o seu número de telefone em "Entrar" ou recupere a palavra-passe.'
+        };
+      }
 
       const cleanPassword = (password || '').trim();
       if (!cleanPassword || cleanPassword.length < 6) {
@@ -3819,60 +4450,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
-      const syntheticAuthEmail = phoneToSyntheticAuthEmail(normalizedPhone.e164);
-      const phoneIndexId = await computePhoneIndexId(normalizedPhone.e164);
-      if (!syntheticAuthEmail || !phoneIndexId) {
+      const [phoneIndexId, emailIndexId] = await Promise.all([
+        computePhoneIndexId(normalizedPhone.e164),
+        computeEmailIndexId(gmailValidation.canonicalEmail)
+      ]);
+      if (!phoneIndexId || !emailIndexId) {
         return {
           success: false,
-          message: 'Não foi possível normalizar o número de telefone. Verifique o número e tente novamente.'
+          message: 'Não foi possível preparar a verificação segura do telefone e Gmail. Tente novamente.'
         };
       }
 
-      // Prevent duplicate phone numbers across different accounts (Dual accounts share the same UID/phone)
-      try {
-        const existingPhoneIdxSnap = await getDoc(doc(db, 'phone_login_index', phoneIndexId));
-        if (existingPhoneIdxSnap.exists()) {
-          return {
-            success: false,
-            message: 'Este número de telefone já está registado noutra conta. Utilize "Entrar" com o seu telefone ou "Esqueci a palavra-passe".'
-          };
-        }
-      } catch {
-        // Continue to atomic Firebase Auth uniqueness enforcement below
-      }
-
-      const duplicateInLocalState = [...allUsers, ...professionals].some(
-        u => !u.isDeleted && areSamePhoneNumber(u.phone, normalizedPhone.e164)
-      );
-      if (duplicateInLocalState) {
-        return {
-          success: false,
-          message: 'Este número de telefone já está associado a uma conta existente. Por favor inicie sessão em "Entrar".'
-        };
-      }
-
-      // 1. Fail-closed Firebase Authentication registration.
-      // Email is strictly optional: if supplied, use it so the user can sign in with EITHER phone (+244) OR email;
-      // if omitted, use the deterministic synthetic phone identifier so phone + password works without email or SMS.
-      const primaryAuthEmail = cleanOptionalEmail || syntheticAuthEmail;
+      // 1. Criar credencial Firebase Auth com o Gmail real (unicidade atómica de e-mail literal no Auth)
+      let createdFbUser: any = null;
       let firebaseUid = '';
       try {
-        const userCredential = await createUserWithEmailAndPassword(auth, primaryAuthEmail, cleanPassword);
-        firebaseUid = userCredential.user.uid;
+        const userCredential = await createUserWithEmailAndPassword(
+          auth,
+          gmailValidation.normalizedEmail,
+          cleanPassword
+        );
+        createdFbUser = userCredential.user;
+        firebaseUid = createdFbUser.uid;
       } catch (authErr: any) {
         if (authErr?.code === 'auth/email-already-in-use') {
           return {
             success: false,
-            message: cleanOptionalEmail
-              ? 'Este e-mail ou número de telefone já está registado na J Smart Services. Por favor inicie sessão ou recupere a sua palavra-passe.'
-              : 'Este número de telefone já está registado na J Smart Services. Por favor inicie sessão ou recupere a sua palavra-passe.'
+            message: 'Este endereço Gmail já está registado noutra conta. Utilize o seu número de telefone em "Entrar" ou recupere a palavra-passe.'
           };
         } else if (authErr?.code === 'auth/weak-password') {
           return { success: false, message: 'Palavra-passe demasiado fraca. Utilize pelo menos 6 caracteres.' };
         } else if (authErr?.code === 'auth/operation-not-allowed') {
           return {
             success: false,
-            message: 'O registo por telefone e palavra-passe requer que o método "E-mail/Palavra-passe" esteja ativado na Consola do Firebase (Authentication > Sign-in method).'
+            message: 'O registo está temporariamente indisponível na configuração de autenticação. Contacte a administração.'
           };
         } else {
           return {
@@ -3882,7 +4493,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      if (!firebaseUid) {
+      if (!firebaseUid || !createdFbUser) {
         return { success: false, message: 'Falha ao obter identificador de autenticação seguro.' };
       }
 
@@ -3894,22 +4505,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : 'cliente';
 
       const isProRegistration = requestedRole === 'profissional' || requestedAccountType === 'duplo';
-
-      let autoApproveObj = {};
-      if (requestedRole === 'profissional') {
-        const merged = { ...userData, phone: normalizedPhone.e164 } as ProfessionalProfile;
-        const { isApproved } = checkProAutoApproval(merged);
-        if (isApproved) {
-          autoApproveObj = { verified: true, documentsVerified: true, isAutoApproved: true };
-        }
-      }
-
       const safeAvatar = sanitizeMediaUrl(userData.avatar) || '';
       const safePortfolio = Array.isArray(userData.portfolioImages)
         ? userData.portfolioImages.map(u => sanitizeMediaUrl(u)).filter((u): u is string => Boolean(u))
         : [];
 
-      // Obtain authoritative server UTC timestamp when available
       let authoritativeNowMs = Date.now();
       try {
         const timeController = new AbortController();
@@ -3928,83 +4528,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const nowIso = new Date(authoritativeNowMs).toISOString();
 
-      // Anti-duplicate initial free-trial protection (one initial 30-day free trial per phone/email/document)
-      const normalizedPhoneDigits = normalizedPhone.digits;
-      const normalizedDocNum = (userData.documentNumber || '').trim().toUpperCase();
-
-      let alreadyUsedTrial = false;
-      const claimIdsToRecord: string[] = [];
-
-      if (isProRegistration) {
-        const existingLocalMatch = [...allUsers, ...professionals].some(u => {
-          const samePhone = areSamePhoneNumber(u.phone, normalizedPhone.e164);
-          const sameEmail = Boolean(cleanOptionalEmail && u.email && u.email.toLowerCase() === cleanOptionalEmail);
-          const sameDoc = Boolean(normalizedDocNum && u.documentNumber && u.documentNumber.trim().toUpperCase() === normalizedDocNum);
-          return (samePhone || sameEmail || sameDoc) && u.id !== firebaseUid;
-        });
-        if (existingLocalMatch) {
-          alreadyUsedTrial = true;
-        }
-
-        const hashInputs: Array<{ prefix: string; value: string }> = [];
-        if (normalizedPhoneDigits.length >= 9) {
-          hashInputs.push({ prefix: 'phone', value: normalizedPhoneDigits.slice(-9) });
-        }
-        if (cleanOptionalEmail) {
-          hashInputs.push({ prefix: 'email', value: cleanOptionalEmail });
-        }
-        if (normalizedDocNum) {
-          hashInputs.push({ prefix: 'doc', value: normalizedDocNum });
-        }
-        hashInputs.push({ prefix: 'uid', value: firebaseUid });
-
-        for (const item of hashInputs) {
-          const digest = await computeSha256Hex(`${item.prefix}:${item.value}`);
-          if (!digest) continue;
-          const claimId = `${item.prefix}_${digest}`;
-          try {
-            const claimSnap = await getDoc(doc(db, 'trial_claims', claimId));
-            if (claimSnap.exists()) {
-              const claimOwner = (claimSnap.data() as any)?.claimedBy;
-              if (claimOwner && claimOwner !== firebaseUid) {
-                alreadyUsedTrial = true;
-              }
-            } else {
-              claimIdsToRecord.push(claimId);
-            }
-          } catch {
-            claimIdsToRecord.push(claimId);
-          }
-        }
-      }
-
       const proEntitlement = isProRegistration
         ? buildProfessionalEntitlementFields({
             uid: firebaseUid,
             nowMs: authoritativeNowMs,
-            alreadyUsedTrial
+            alreadyUsedTrial: false
           })
         : null;
 
       const newUserObj: User = stripSensitiveFields({
         id: firebaseUid,
-        name: (userData.name || 'Novo Utilizador').trim(),
-        email: cleanOptionalEmail,
+        name: nameValidation.normalizedName,
+        email: gmailValidation.normalizedEmail,
+        emailCanonical: gmailValidation.canonicalEmail,
+        emailHash: emailIndexId,
+        emailVerificationRequired: true,
+        emailVerified: false,
+        accountActivationStatus: 'PENDING_EMAIL_VERIFICATION',
         phone: normalizedPhone.e164,
         phoneE164: normalizedPhone.e164,
         phoneHash: phoneIndexId,
-        authIdentifierType: 'phone',
+        authIdentifierType: 'verified_gmail',
         gender: userData.gender || 'masculino',
         role: requestedRole,
         accountType: requestedAccountType,
         province: userData.province || 'Luanda',
         city: userData.city || userData.province || 'Luanda',
         address: userData.address || '',
-        documentNumber: userData.documentNumber || '',
+        documentNumber: '',
         categories: Array.isArray(userData.categories) ? userData.categories : [],
         avatar: safeAvatar,
         photoURL: safeAvatar,
-        verified: true,
+        verified: false,
         walletBalanceKz: 0,
         blocked: false,
         isDeleted: false,
@@ -4022,41 +4577,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } : {}),
         createdAt: nowIso,
         updatedAt: nowIso,
-        registrationSource: userData.registrationSource || 'Registo J Smart Services',
-        ...autoApproveObj
+        registrationSource: userData.registrationSource || 'Registo J Smart Services'
       });
 
       const userFirestorePayload = {
         ...newUserObj,
+        pendingCreatedServerTimestamp: serverTimestamp(),
         ...(isProRegistration ? { trialStartServerTimestamp: serverTimestamp() } : {})
       };
 
-      // 2. Persist sanitized profile + privacy-preserving hashed phone login index (never storing password)
-      await setDoc(doc(db, 'users', firebaseUid), userFirestorePayload, { merge: true });
-      await setDoc(
-        doc(db, 'phone_login_index', phoneIndexId),
-        {
-          uid: firebaseUid,
-          authMode: cleanOptionalEmail ? 'legacy_email' : 'phone_synthetic',
-          authEmail: primaryAuthEmail,
-          hasRealEmail: Boolean(cleanOptionalEmail),
-          updatedAt: nowIso
-        },
-        { merge: true }
-      ).catch(err => {
-        logFirestoreWarning(err, OperationType.CREATE, `phone_login_index/${phoneIndexId}`);
+      // 2. writeBatch() ATÓMICO com blind claim nos índices (phone_login_index + email_uniqueness_index)
+      //    e criação do perfil privado. NÃO publica professionals_public nem trial_claims antes da confirmação!
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'phone_login_index', phoneIndexId), {
+        uid: firebaseUid,
+        authMode: 'verified_gmail',
+        authEmail: gmailValidation.normalizedEmail,
+        hasRealEmail: true,
+        verificationState: 'pending',
+        pendingCreatedServerTimestamp: serverTimestamp(),
+        updatedAt: nowIso
       });
+      batch.set(doc(db, 'email_uniqueness_index', emailIndexId), {
+        uid: firebaseUid,
+        verificationState: 'pending',
+        pendingCreatedServerTimestamp: serverTimestamp(),
+        updatedAt: nowIso
+      });
+      batch.set(doc(db, 'users', firebaseUid), userFirestorePayload);
 
-      // 3. If Professional/Duplo, persist private profile + PII-free public catalog + trial claims
       if (isProRegistration && proEntitlement) {
         const proProfileToSave: ProfessionalProfile = stripSensitiveFields({
           id: firebaseUid,
           name: newUserObj.name,
           email: newUserObj.email,
+          emailCanonical: newUserObj.emailCanonical,
+          emailHash: emailIndexId,
+          emailVerificationRequired: true,
+          emailVerified: false,
+          accountActivationStatus: 'PENDING_EMAIL_VERIFICATION',
           phone: newUserObj.phone,
           phoneE164: normalizedPhone.e164,
           phoneHash: phoneIndexId,
-          authIdentifierType: 'phone',
+          authIdentifierType: 'verified_gmail',
           gender: newUserObj.gender,
           province: newUserObj.province,
           city: newUserObj.city || 'Luanda',
@@ -4072,11 +4635,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           reviewCount: 0,
           completedJobs: 0,
           status: 'disponivel',
-          verified: true,
-          documentsVerified: true,
+          verified: false,
+          documentsVerified: false,
           address: userData.address || `${newUserObj.province}, Angola`,
-          documentType: userData.documentType || 'Bilhete de Identidade',
-          documentNumber: userData.documentNumber || '',
+          documentType: '',
+          documentNumber: '',
           portfolioImages: safePortfolio,
           registrationSource: userData.registrationSource || 'Registo J Smart Services',
           walletBalanceKz: 0,
@@ -4095,62 +4658,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           createdAt: nowIso,
           updatedAt: nowIso
         });
-        await setDoc(doc(db, 'professionals', firebaseUid), {
+        batch.set(doc(db, 'professionals', firebaseUid), {
           ...proProfileToSave,
+          pendingCreatedServerTimestamp: serverTimestamp(),
           trialStartServerTimestamp: serverTimestamp()
-        }, { merge: true });
-        await setDoc(doc(db, 'professionals_public', firebaseUid), toPublicProData(proProfileToSave), { merge: true });
-
-        if (!alreadyUsedTrial && claimIdsToRecord.length > 0) {
-          await Promise.allSettled(
-            claimIdsToRecord.map(claimId =>
-              setDoc(doc(db, 'trial_claims', claimId), {
-                claimedBy: firebaseUid,
-                trialDurationDays: POST_CAMPAIGN_TRIAL_DAYS,
-                christmasCampaignClaimed: proEntitlement.christmasCampaignEligible,
-                trialEndsAt: proEntitlement.trialEndsAt,
-                createdAt: serverTimestamp()
-              })
-            )
-          );
-        }
-
-        setProfessionals(prev => {
-          const exists = prev.some(p => p.id === firebaseUid || areSamePhoneNumber(p.phone, proProfileToSave.phone));
-          if (exists) {
-            return prev.map(p => (p.id === firebaseUid || areSamePhoneNumber(p.phone, proProfileToSave.phone)) ? { ...p, ...proProfileToSave } : p);
-          }
-          return [proProfileToSave, ...prev];
         });
       }
 
-      setFirebaseAuthUid(firebaseUid);
-
-      // 4. Update React state
-      setAllUsers(prev => {
-        const exists = prev.some(u => u.id === firebaseUid || areSamePhoneNumber(u.phone, newUserObj.phone));
-        if (exists) {
-          return prev.map(u => (u.id === firebaseUid || areSamePhoneNumber(u.phone, newUserObj.phone)) ? { ...u, ...newUserObj } : u);
+      try {
+        await batch.commit();
+      } catch (batchErr: any) {
+        // ROLLBACK OBRIGATÓRIO: eliminar conta Firebase Auth recém-criada (até 3 tentativas) + signOut.
+        // ZERO .catch() silencioso na gravação dos índices!
+        logFirestoreWarning(batchErr, OperationType.CREATE, `atomic_registration/${firebaseUid}`);
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await deleteUser(createdFbUser);
+            break;
+          } catch {
+            if (attempt === 2) {
+              await signOut(auth).catch(() => {});
+            }
+          }
         }
-        return [newUserObj, ...prev];
-      });
+        await signOut(auth).catch(() => {});
+        setPendingEmailVerificationUser(null);
+        setFirebaseAuthUid(null);
+        setIsLoggedIn(false);
 
-      setCurrentUser(newUserObj);
-      setIsLoggedIn(true);
-
-      if (requestedRole === 'profissional') {
-        setActiveTab('pro_dashboard');
-      } else {
-        setActiveTab('home');
+        const isPermissionOrConflict =
+          batchErr?.code === 'permission-denied' || batchErr?.code === 'already-exists';
+        return {
+          success: false,
+          message: isPermissionOrConflict
+            ? 'Este número de telefone ou endereço Gmail já está registado ou reservado noutra conta. Utilize "Entrar" ou "Esqueci a palavra-passe".'
+            : 'Não foi possível concluir o registo de forma segura. Verifique a ligação à internet e tente novamente.'
+        };
       }
 
-      return { success: true, message: 'Conta criada com sucesso! Já pode entrar sempre com o seu número de telefone.' };
+      // 3. Enviar link oficial de confirmação de Gmail (com fallback controlado caso o continue-URI não esteja autorizado)
+      try {
+        await sendEmailVerification(createdFbUser, buildEmailVerificationActionCodeSettings());
+        const nowTs = Date.now();
+        saveResendCooldownState(firebaseUid, { lastSentAtMs: nowTs, sentTimestampsMs: [nowTs] });
+      } catch (verifyErr: any) {
+        if (
+          verifyErr?.code === 'auth/invalid-continue-uri' ||
+          verifyErr?.code === 'auth/unauthorized-continue-uri'
+        ) {
+          try {
+            await sendEmailVerification(createdFbUser);
+            const nowTs = Date.now();
+            saveResendCooldownState(firebaseUid, { lastSentAtMs: nowTs, sentTimestampsMs: [nowTs] });
+          } catch {
+            // Utilizador cai no ecrã pendente e pode clicar em "Reenviar link de confirmação"
+          }
+        }
+        // Utilizador cai no ecrã pendente e pode clicar em "Reenviar link de confirmação"
+      }
+
+      // Conta pendente: NÃO entra no painel nem anexa listeners protegidos antes da confirmação do Gmail!
+      setPendingEmailVerificationUser(newUserObj);
+      setFirebaseAuthUid(null);
+      setIsLoggedIn(false);
+
+      return {
+        success: true,
+        pendingEmailVerification: true,
+        message: 'Conta reservada! Enviámos um link de confirmação para o seu Gmail para ativar o acesso.'
+      };
     } catch (err: any) {
       logFirestoreWarning(err, OperationType.CREATE, 'users');
       return {
         success: false,
         message: 'Erro ao gravar o cadastro na base de dados. Por favor verifique a sua ligação e tente novamente.'
       };
+    } finally {
+      activeCredentialLoginRef.current = false;
     }
   };
 
@@ -4165,6 +4749,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     role?: UserRole;
     suggestLegacyMigration?: boolean;
     needsAdminEmailVerification?: boolean;
+    pendingEmailVerification?: boolean;
     providerDisabled?: boolean;
   }> => {
     activeCredentialLoginRef.current = true;
@@ -4189,120 +4774,221 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const phoneIndexId = await computePhoneIndexId(normalizedPhone.e164);
       const syntheticEmail = phoneToSyntheticAuthEmail(normalizedPhone.e164);
-
-      // Build ordered list of Firebase Auth login identifiers for this phone (zero enumeration, no SMS required)
-      const candidateAuthEmails: string[] = [];
-      const addCandidate = (emailCandidate?: string | null) => {
-        const clean = (emailCandidate || '').trim().toLowerCase();
-        if (clean && clean.includes('@') && !candidateAuthEmails.includes(clean)) {
-          candidateAuthEmails.push(clean);
-        }
-      };
-
-      // 1) One-time legacy migration email (only if an unindexed old email account supplies it once to link)
-      if (options?.legacyEmail) {
-        addCandidate(options.legacyEmail);
-      }
-
-      // 2) Privacy-preserving hashed phone_login_index lookup (timeout-bounded so slow networks never stall login)
-      let hasIndexedMapping = false;
-      if (phoneIndexId) {
-        try {
-          const idxSnap = await Promise.race([
-            getDoc(doc(db, 'phone_login_index', phoneIndexId)),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
-          ]);
-          if (idxSnap && idxSnap.exists()) {
-            const idxData = idxSnap.data() as { authEmail?: string };
-            if (idxData?.authEmail) {
-              hasIndexedMapping = true;
-              addCandidate(idxData.authEmail);
-            }
-          }
-        } catch {
-          // Safe fallback to deterministic identifiers below
-        }
-      }
-
-      // 3) Standard phone-native deterministic Firebase Auth identifier
-      addCandidate(syntheticEmail);
-
-      // 4) Official Super Administrator seamless phone-to-existing-account resolution (no duplicate admin created)
       const isOfficialAdminLoginPhone = isOfficialAdminPhone(normalizedPhone.e164);
-      if (isOfficialAdminLoginPhone) {
-        addCandidate(OFFICIAL_ADMIN_EMAIL);
-      }
 
-      // 5) Real Firebase Auth verification (fail closed, server-verified scrypt hash; no SMS required)
+      // Fluxo principal seguro: autenticação server-side via Cloudflare Worker (POST /api/v1/auth/login)
+      // Resolve phone_login_index privadamente no servidor, valida palavra-passe no Firebase Identity Toolkit
+      // e emite um Custom Token curto apenas com `uid` — zero exposição de Gmail/UID ao navegador.
+      const strictWorkerAuthOnlyClient =
+        String((import.meta as any)?.env?.VITE_STRICT_WORKER_AUTH_ONLY || '').trim().toLowerCase() === 'true';
       let fbUser: any = null;
-      let lastAuthErrorCode = '';
-      let primaryAuthErrorCode = '';
-      for (let i = 0; i < candidateAuthEmails.length; i += 1) {
-        const candidateEmail = candidateAuthEmails[i];
-        try {
-          const credential = await signInWithEmailAndPassword(auth, candidateEmail, passTrimmed);
-          fbUser = credential.user;
-          break;
-        } catch (authErr: any) {
-          const code = authErr?.code || '';
-          lastAuthErrorCode = code;
-          // Preserve the first/most informative Firebase error
-          if (
-            !primaryAuthErrorCode ||
-            code === 'auth/operation-not-allowed' ||
-            code === 'auth/wrong-password' ||
-            code === 'auth/network-request-failed'
-          ) {
-            primaryAuthErrorCode = code;
-          }
-          if (code === 'auth/too-many-requests') {
+      let workerHandledAuth = false;
+      let workerNetworkFailed = false;
+      let receivedCustomToken: string | null = null;
+      try {
+        const loginRequestId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `req_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+        const workerController = new AbortController();
+        const workerTimer = setTimeout(() => workerController.abort(), 9000);
+        const workerResp = await fetch('/api/v1/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Request-Id': loginRequestId
+          },
+          body: JSON.stringify({
+            phone: normalizedPhone.e164,
+            password: passTrimmed,
+            ...(options?.legacyEmail ? { legacyEmail: options.legacyEmail.trim().toLowerCase() } : {})
+          }),
+          signal: workerController.signal
+        });
+        clearTimeout(workerTimer);
+
+        const workerJson = (await workerResp.json().catch(() => null)) as {
+          success?: boolean;
+          customToken?: string;
+          code?: string;
+          message?: string;
+          providerDisabled?: boolean;
+        } | null;
+
+        // Só degrada para o fluxo de transição se o modo estrito NÃO estiver ativo E o Worker
+        // devolver 503 WORKER_AUTH_NOT_CONFIGURED (credenciais ainda não configuradas) ou 404 (pré-visualização estática).
+        const isTransitionUnconfigured =
+          !strictWorkerAuthOnlyClient &&
+          (workerResp.status === 404 ||
+            (workerResp.status === 503 && workerJson?.code === 'WORKER_AUTH_NOT_CONFIGURED'));
+
+        if (!isTransitionUnconfigured) {
+          workerHandledAuth = true;
+          if (workerResp.ok && workerJson?.success && workerJson?.customToken) {
+            receivedCustomToken = workerJson.customToken;
+          } else if (workerJson?.providerDisabled) {
             return {
               success: false,
-              message: 'Demasiadas tentativas falhadas. Por segurança, aguarde alguns minutos ou utilize "Esqueci a palavra-passe".'
+              providerDisabled: true,
+              message: isOfficialAdminLoginPhone
+                ? 'O login por telefone e palavra-passe está bloqueado no servidor Firebase (PASSWORD_LOGIN_DISABLED) porque o provedor "Email/Password" ainda está desativado na Consola do Firebase. Entre agora usando "Entrar com Conta Google da Administração" e ative "Email/Password" no Firebase Console.'
+                : (workerJson.message || 'O início de sessão por telefone e palavra-passe está temporariamente desativado na configuração do Firebase Authentication.')
+            };
+          } else {
+            return {
+              success: false,
+              message:
+                workerJson?.message ||
+                'Número de telefone ou palavra-passe incorretos. Verifique os seus dados ou utilize "Esqueci a palavra-passe".'
             };
           }
+        }
+      } catch {
+        workerNetworkFailed = true;
+      }
+
+      if (receivedCustomToken) {
+        try {
+          const credential = await signInWithCustomToken(auth, receivedCustomToken);
+          fbUser = credential.user;
+        } catch (tokenErr: any) {
+          const code = tokenErr?.code || '';
           if (code === 'auth/user-disabled') {
             return {
               success: false,
               message: 'Esta conta foi desativada. Contacte o suporte da J Smart Services (+244 956 011 985).'
             };
           }
-          if (code === 'auth/network-request-failed' || code === 'auth/operation-not-allowed') {
-            break;
+          if (code === 'auth/invalid-custom-token' || code === 'auth/custom-token-mismatch') {
+            return {
+              success: false,
+              message: 'Token de sessão inválido ou expirado. Tente iniciar sessão novamente.'
+            };
           }
-          if (hasIndexedMapping && i === 0 && code === 'auth/wrong-password') {
-            break;
+          if (code === 'auth/network-request-failed') {
+            return {
+              success: false,
+              message: 'Sem ligação à internet. Verifique a sua rede e tente novamente.'
+            };
           }
+          return {
+            success: false,
+            message: 'Não foi possível concluir a autenticação segura neste momento. Tente novamente em instantes.'
+          };
+        }
+      } else if (workerNetworkFailed && strictWorkerAuthOnlyClient) {
+        return {
+          success: false,
+          message: 'Sem ligação ao servidor de autenticação segura. Verifique a sua rede e tente novamente.'
+        };
+      }
+
+      if (!workerHandledAuth) {
+        // Fluxo de transição compatível (usado apenas enquanto as credenciais do Worker ainda não estão ativas)
+        const candidateAuthEmails: string[] = [];
+        const addCandidate = (emailCandidate?: string | null) => {
+          const clean = (emailCandidate || '').trim().toLowerCase();
+          if (clean && clean.includes('@') && !candidateAuthEmails.includes(clean)) {
+            candidateAuthEmails.push(clean);
+          }
+        };
+
+        if (options?.legacyEmail) {
+          addCandidate(options.legacyEmail);
+        }
+
+        let hasIndexedMapping = false;
+        if (phoneIndexId) {
+          try {
+            const idxSnap = await Promise.race([
+              getDoc(doc(db, 'phone_login_index', phoneIndexId)),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+            ]);
+            if (idxSnap && idxSnap.exists()) {
+              const idxData = idxSnap.data() as { authEmail?: string };
+              if (idxData?.authEmail) {
+                hasIndexedMapping = true;
+                addCandidate(idxData.authEmail);
+              }
+            }
+          } catch {
+            // Safe fallback to deterministic identifiers below
+          }
+        }
+
+        addCandidate(syntheticEmail);
+
+        if (isOfficialAdminLoginPhone) {
+          addCandidate(OFFICIAL_ADMIN_EMAIL);
+        }
+
+        let lastAuthErrorCode = '';
+        let primaryAuthErrorCode = '';
+        for (let i = 0; i < candidateAuthEmails.length; i += 1) {
+          const candidateEmail = candidateAuthEmails[i];
+          try {
+            const credential = await signInWithEmailAndPassword(auth, candidateEmail, passTrimmed);
+            fbUser = credential.user;
+            break;
+          } catch (authErr: any) {
+            const code = authErr?.code || '';
+            lastAuthErrorCode = code;
+            if (
+              !primaryAuthErrorCode ||
+              code === 'auth/operation-not-allowed' ||
+              code === 'auth/wrong-password' ||
+              code === 'auth/network-request-failed'
+            ) {
+              primaryAuthErrorCode = code;
+            }
+            if (code === 'auth/too-many-requests') {
+              return {
+                success: false,
+                message: 'Demasiadas tentativas falhadas. Por segurança, aguarde alguns minutos ou utilize "Esqueci a palavra-passe".'
+              };
+            }
+            if (code === 'auth/user-disabled') {
+              return {
+                success: false,
+                message: 'Esta conta foi desativada. Contacte o suporte da J Smart Services (+244 956 011 985).'
+              };
+            }
+            if (code === 'auth/network-request-failed' || code === 'auth/operation-not-allowed') {
+              break;
+            }
+            if (hasIndexedMapping && i === 0 && code === 'auth/wrong-password') {
+              break;
+            }
+          }
+        }
+
+        if (!fbUser) {
+          const effectiveErrorCode = primaryAuthErrorCode || lastAuthErrorCode;
+          if (effectiveErrorCode === 'auth/operation-not-allowed') {
+            return {
+              success: false,
+              providerDisabled: true,
+              message: isOfficialAdminLoginPhone
+                ? 'O login por telefone e palavra-passe está bloqueado no servidor Firebase (PASSWORD_LOGIN_DISABLED) porque o provedor "Email/Password" ainda está desativado na Consola do Firebase. Entre agora usando "Entrar com Conta Google da Administração" e ative "Email/Password" no Firebase Console.'
+                : 'O início de sessão por telefone e palavra-passe está temporariamente desativado na configuração do Firebase Authentication (Email/Password desativado). O administrador precisa de ativar este método na Consola do Firebase.'
+            };
+          }
+          return {
+            success: false,
+            message:
+              effectiveErrorCode === 'auth/network-request-failed'
+                ? 'Sem ligação à internet. Verifique a sua rede e tente novamente.'
+                : (isOfficialAdminLoginPhone
+                    ? 'A palavra-passe ainda não está associada à conta oficial de administrador ou está incorreta. Entre com "Entrar com Conta Google da Administração" e associe a sua palavra-passe no Painel Admin.'
+                    : 'Número de telefone ou palavra-passe incorretos. Verifique os seus dados ou utilize "Esqueci a palavra-passe".')
+          };
         }
       }
 
       if (!fbUser) {
-        const effectiveErrorCode = primaryAuthErrorCode || lastAuthErrorCode;
-        console.warn('[JSmartAuth] Phone login rejected by Firebase Auth', {
-          code: effectiveErrorCode || 'unknown',
-          hasIndexedMapping,
-          candidatesTried: candidateAuthEmails.length
-        });
-        if (effectiveErrorCode === 'auth/operation-not-allowed') {
-          return {
-            success: false,
-            providerDisabled: true,
-            message: isOfficialAdminLoginPhone
-              ? 'O login por telefone e palavra-passe está bloqueado no servidor Firebase (PASSWORD_LOGIN_DISABLED) porque o provedor "Email/Password" ainda está desativado na Consola do Firebase. Entre agora usando "Entrar com Conta Google da Administração" e ative "Email/Password" no Firebase Console.'
-              : 'O início de sessão por telefone e palavra-passe está temporariamente desativado na configuração do Firebase Authentication (Email/Password desativado). O administrador precisa de ativar este método na Consola do Firebase.'
-          };
-        }
-        const shouldSuggestMigration = !hasIndexedMapping && !options?.legacyEmail && !isOfficialAdminLoginPhone;
         return {
           success: false,
-          suggestLegacyMigration: shouldSuggestMigration,
-          message: shouldSuggestMigration
-            ? 'Número de telefone ou palavra-passe incorretos. Se criou a sua conta anteriormente com e-mail, associe o seu número abaixo numa única vez.'
-            : (effectiveErrorCode === 'auth/network-request-failed'
-                ? 'Sem ligação à internet. Verifique a sua rede e tente novamente.'
-                : (isOfficialAdminLoginPhone
-                    ? 'A palavra-passe ainda não está associada à conta oficial de administrador ou está incorreta. Entre com "Entrar com Conta Google da Administração" e associe a sua palavra-passe no Painel Admin.'
-                    : 'Número de telefone ou palavra-passe incorretos. Verifique os seus dados ou utilize "Esqueci a palavra-passe".'))
+          message: 'Não foi possível concluir a autenticação neste momento. Tente novamente.'
         };
       }
 
@@ -4386,9 +5072,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         adminSubRole: finalRole === 'admin' ? (baseProfile.adminSubRole || 'super_admin') : baseProfile.adminSubRole
       });
 
-      // 7. Non-destructive background sync of phone_login_index (never alters existing phone or user data)
+      // Deteção de conta órfã (dupla falha no registo): nunca toca em contas antigas ou verificadas
+      if (
+        isOrphanIncompleteRegistrationCandidate({
+          fbEmail: fbUser.email,
+          fbEmailVerified: Boolean(fbUser.emailVerified),
+          hasUserDoc: Boolean(userDocData),
+          hasProDoc: Boolean(proDocData),
+          isAdmin: hasAdminRecord
+        })
+      ) {
+        try {
+          await deleteUser(fbUser);
+        } catch {
+          await signOut(auth).catch(() => {});
+        }
+        setPendingEmailVerificationUser(null);
+        setFirebaseAuthUid(null);
+        setIsLoggedIn(false);
+        return {
+          success: false,
+          message: 'O registo anterior foi interrompido por falha de rede. Por favor crie novamente a sua conta.'
+        };
+      }
+
+      // Separação rigorosa: novas contas com emailVerificationRequired === true
+      // Contas antigas (sem emailVerificationRequired === true) continuam a entrar diretamente SEM alterações!
+      if (!hasAdminRecord && userDocData?.emailVerificationRequired === true) {
+        try {
+          await fbUser.reload();
+        } catch {
+          // Mantém estado atual se offline
+        }
+
+        if (isNewAccountPendingEmailVerification(userDocData, Boolean(fbUser.emailVerified))) {
+          setPendingEmailVerificationUser(finalUser);
+          setFirebaseAuthUid(null);
+          setIsLoggedIn(false);
+          return {
+            success: true,
+            role: finalRole,
+            pendingEmailVerification: true,
+            message: 'Por favor confirme o link enviado para o seu Gmail para ativar a conta.'
+          };
+        }
+
+        if (needsIdempotentPostVerificationActivation(userDocData, Boolean(fbUser.emailVerified))) {
+          const activated = await finalizeVerifiedAccountActivationIfNeeded(fbUser, userDocData, proDocData);
+          if (activated) {
+            finalUser.emailVerified = true;
+            finalUser.accountActivationStatus = 'ACTIVE';
+            finalUser.verified = true;
+          }
+        }
+      }
+
+      // 7. Non-destructive background sync of phone_login_index & email_uniqueness_index
+      // (ONLY for legacy accounts; never overwrites verified_gmail schema or another user's index)
       const nowIso = new Date().toISOString();
-      if (phoneIndexId && fbUser.email) {
+      const isLegacyNonVerifiedGmailSchema =
+        userDocData?.emailVerificationRequired !== true &&
+        userDocData?.authIdentifierType !== 'verified_gmail';
+      if (phoneIndexId && fbUser.email && isLegacyNonVerifiedGmailSchema) {
         const isSynth = isSyntheticPhoneAuthEmail(fbUser.email);
         setDoc(
           doc(db, 'phone_login_index', phoneIndexId),
@@ -4401,6 +5146,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           },
           { merge: true }
         ).catch(() => {});
+      }
+
+      if (isLegacyNonVerifiedGmailSchema) {
+        const legacyGmailCandidate = isGmailLikeAddress(publicEmail)
+          ? publicEmail
+          : (isGmailLikeAddress(fbUser.email) ? fbUser.email : '');
+        if (legacyGmailCandidate) {
+          computeEmailIndexId(legacyGmailCandidate)
+            .then(legacyEmailIdxId => {
+              if (!legacyEmailIdxId) return;
+              return setDoc(
+                doc(db, 'email_uniqueness_index', legacyEmailIdxId),
+                buildLegacyEmailUniquenessIndexPayload({
+                  uid: fbUser.uid,
+                  emailVerified: Boolean(fbUser.emailVerified),
+                  nowIso
+                })
+              );
+            })
+            .catch(() => {});
+        }
       }
 
       // Preserve existing user's original phone untouched; only backfill missing phoneE164/phoneHash metadata
@@ -4456,6 +5222,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
 
+      setPendingEmailVerificationUser(null);
       loginUser(finalUser, finalRole);
       setFirebaseAuthUid(fbUser.uid);
 
@@ -4763,7 +5530,74 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Fallback smoothly to hashed index resolution / secure identity verification
       }
 
-      // 2. Check hashed phone_login_index (and official Admin phone) to trigger automatic reset if a real email is linked
+      // 2. Recuperação segura por telefone via Cloudflare Worker (POST /api/v1/auth/recovery/by-phone):
+      //    consulta phone_login_index privadamente no servidor e dispara reset sem expor o Gmail ao navegador.
+      const strictWorkerAuthOnlyRec =
+        String((import.meta as any)?.env?.VITE_STRICT_WORKER_AUTH_ONLY || '').trim().toLowerCase() === 'true';
+      let recoveryNetworkFailed = false;
+      try {
+        const recController = new AbortController();
+        const recTimer = setTimeout(() => recController.abort(), 6000);
+        const recRequestId =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+        const recResp = await fetch('/api/v1/auth/recovery/by-phone', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Request-Id': recRequestId
+          },
+          body: JSON.stringify({ phone: normalized.e164 }),
+          signal: recController.signal
+        });
+        clearTimeout(recTimer);
+
+        const recJson = (await recResp.json().catch(() => null)) as {
+          success?: boolean;
+          code?: string;
+          message?: string;
+        } | null;
+
+        const isTransitionUnconfigured =
+          !strictWorkerAuthOnlyRec &&
+          (recResp.status === 404 ||
+            (recResp.status === 503 && recJson?.code === 'WORKER_AUTH_NOT_CONFIGURED'));
+
+        if (!isTransitionUnconfigured) {
+          if (recResp.status === 429) {
+            return {
+              success: false,
+              message: recJson?.message || RECOVERY_MESSAGES.RATE_LIMIT
+            };
+          }
+          if (recResp.ok && recJson?.success) {
+            return {
+              success: true,
+              deliveryChannel: 'email_link',
+              maskedContact: maskedPhone,
+              message:
+                recJson.message ||
+                'Se existir uma conta com e-mail associada a este número de telefone, enviámos uma ligação segura de redefinição de palavra-passe.'
+            };
+          }
+          return {
+            success: false,
+            message: recJson?.message || 'Não foi possível processar o pedido de recuperação neste momento.'
+          };
+        }
+      } catch {
+        recoveryNetworkFailed = true;
+      }
+
+      if (recoveryNetworkFailed && strictWorkerAuthOnlyRec) {
+        return {
+          success: false,
+          message: 'Sem ligação ao servidor de recuperação segura. Verifique a sua rede e tente novamente.'
+        };
+      }
+
+      // 3. Fallback de transição (enquanto credenciais do Worker não estão configuradas)
       let linkedRealEmail: string | null = null;
       if (isOfficialAdminPhone(normalized.e164)) {
         linkedRealEmail = OFFICIAL_ADMIN_EMAIL;
@@ -4773,13 +5607,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           try {
             const idxSnap = await getDoc(doc(db, 'phone_login_index', phoneIndexId));
             if (idxSnap.exists()) {
-              const idxData = idxSnap.data() as { authEmail?: string; authMode?: string; hasRealEmail?: boolean };
+              const idxData = idxSnap.data() as { authEmail?: string };
               if (idxData?.authEmail && !isSyntheticPhoneAuthEmail(idxData.authEmail)) {
                 linkedRealEmail = idxData.authEmail;
               }
             }
           } catch {
-            // Continue safely to phone identity verification
+            // Continue safely to generic anti-enumeration response
           }
         }
       }
@@ -4787,7 +5621,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (linkedRealEmail) {
         try {
           await sendPasswordResetEmail(auth, linkedRealEmail, {
-            url: `${OFFICIAL_APP_URL}/?login=true`,
+            url: buildPasswordResetContinueUrl(),
             handleCodeInApp: false
           });
         } catch (err: any) {
@@ -4806,16 +5640,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           success: true,
           deliveryChannel: 'email_link',
           maskedContact: maskedPhone,
-          message: `Conta associada ao telefone ${maskedPhone} localizada! Enviámos automaticamente uma ligação segura de redefinição de palavra-passe para o contacto associado à sua conta (verifique também a pasta Spam).`
+          message:
+            'Se existir uma conta com e-mail associada a este número de telefone, enviámos uma ligação segura de redefinição de palavra-passe.'
         };
       }
 
-      // 3. Phone-only account without SMS gateway or linked email -> Secure Identity Verification (no OTP exposed in browser)
+      // 4. Conta sem e-mail associado -> verificação assistida sem expor estado do número
       return {
         success: true,
         deliveryChannel: 'identity_verification',
         maskedContact: maskedPhone,
-        message: `Número ${maskedPhone} reconhecido. Como esta conta utiliza apenas telefone, confirme os dados de identidade abaixo para concluir a recuperação com segurança.`
+        message:
+          'Se existir uma conta com e-mail associada a este número de telefone, enviámos uma ligação segura de redefinição. Caso a sua conta utilize apenas telefone, conclua a verificação assistida abaixo.'
       };
     } catch {
       return {
@@ -4986,6 +5822,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const indexedLegacyEmailPhones = new Set<string>();
 
       for (const [uid, account] of mergedById.entries()) {
+        const isVerifiedGmailAccountRecord =
+          account.emailVerificationRequired === true || account.authIdentifierType === 'verified_gmail';
+        const publicEmail = getPublicUserEmail(account.email);
+
+        // Non-destructive backfill of missing email_uniqueness_index for legacy accounts with a real Gmail
+        // (never overwrites an existing entry and never alters users/{uid})
+        if (!isVerifiedGmailAccountRecord && isGmailLikeAddress(publicEmail)) {
+          const legacyEmailIdxId = await computeEmailIndexId(publicEmail);
+          if (legacyEmailIdxId) {
+            try {
+              const existingEmailIdx = await getDoc(doc(db, 'email_uniqueness_index', legacyEmailIdxId));
+              if (!existingEmailIdx.exists()) {
+                await setDoc(
+                  doc(db, 'email_uniqueness_index', legacyEmailIdxId),
+                  buildLegacyEmailUniquenessIndexPayload({
+                    uid,
+                    emailVerified: Boolean(account.emailVerified),
+                    nowIso
+                  })
+                );
+              }
+            } catch {
+              // Keep non-destructive sync resilient
+            }
+          }
+        }
+
         const norm = normalizePhoneNumber(extractRawPhone(account));
         if (!norm.isValid) {
           skippedCount += 1;
@@ -4998,7 +5861,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           continue;
         }
 
-        const publicEmail = getPublicUserEmail(account.email);
+        // CRITICAL: Never overwrite a new verified_gmail account's phone_login_index with authMode 'legacy_email'
+        if (isVerifiedGmailAccountRecord) {
+          skippedCount += 1;
+          continue;
+        }
+
         const authEmailToIndex = publicEmail
           ? publicEmail.toLowerCase()
           : (phoneToSyntheticAuthEmail(norm.e164) || '');
@@ -5031,7 +5899,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
 
-      // Ensure both official Super Admin phones (+244924835279 and +244956011985) map to the existing verified admin UID
+      // Ensure both official Super Admin phones (+244924835279 and +244956011985) and official Gmail are indexed
       const fbAdminEmail = (auth.currentUser.email || '').trim().toLowerCase();
       if (fbAdminEmail === OFFICIAL_ADMIN_EMAIL) {
         for (const adminCanonDigits of OFFICIAL_ADMIN_PHONES_CANONICAL) {
@@ -5049,6 +5917,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               { merge: true }
             ).catch(() => {});
           }
+        }
+        const adminEmailIdxId = await computeEmailIndexId(OFFICIAL_ADMIN_EMAIL);
+        if (adminEmailIdxId) {
+          await setDoc(
+            doc(db, 'email_uniqueness_index', adminEmailIdxId),
+            buildLegacyEmailUniquenessIndexPayload({
+              uid: auth.currentUser.uid,
+              emailVerified: Boolean(auth.currentUser.emailVerified),
+              nowIso
+            })
+          ).catch(() => {});
         }
       }
 
@@ -5632,9 +6511,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return res;
   };
 
-  const updateUserProfile = (updated: Partial<User & ProfessionalProfile>) => {
+  const updateUserProfile = (
+    updated: Partial<User & ProfessionalProfile>,
+    onResult?: (res: { success: boolean; message?: string }) => void
+  ) => {
     const isAdminActor = currentUser.role === 'admin';
-    const sanitizedUpdates = stripSensitiveFields(updated);
+    const isVerifiedGmailAccount =
+      currentUser.emailVerificationRequired === true ||
+      currentUser.authIdentifierType === 'verified_gmail';
+    const sanitizedUpdates = stripProtectedVerificationFieldsFromProfileUpdate(
+      stripSensitiveFields(updated),
+      { isAdminActor, isVerifiedGmailAccount }
+    );
 
     // Strip privileged fields for non-admins to match Firestore security rules
     if (!isAdminActor) {
@@ -5682,30 +6570,93 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const newUserId = currentUser.id && currentUser.id !== 'guest-client' ? currentUser.id : (auth.currentUser?.uid || '');
     if (!newUserId) {
       console.warn('Atualização de perfil ignorada: sessão não autenticada.');
+      onResult?.({ success: false, message: 'Sessão não autenticada.' });
       return;
     }
+
+    const previousPhoneE164 =
+      normalizePhoneNumber(currentUser.phoneE164 || currentUser.phone).e164 || currentUser.phone || '';
+    const previousPhoneHash = currentUser.phoneHash;
+    let phoneActuallyChanged = false;
+    let requestedNewPhoneE164: string | null = null;
+    let localRejectionMessage: string | null = null;
 
     if (sanitizedUpdates.phone !== undefined) {
       const strictProfilePhone = validateStrictAngolaPhone(sanitizedUpdates.phone);
       const fallbackProfilePhone = strictProfilePhone.isValid ? strictProfilePhone : normalizePhoneNumber(sanitizedUpdates.phone);
       if (fallbackProfilePhone.isValid) {
-        const isChangingPhone = !areSamePhoneNumber(currentUser.phone, fallbackProfilePhone.e164);
-        const isDuplicateOtherAccount = isChangingPhone && [...allUsers, ...professionals].some(
-          u => !u.isDeleted && u.id !== newUserId && areSamePhoneNumber(u.phone, fallbackProfilePhone.e164)
-        );
-        const isHijackingAdminPhone = isChangingPhone && !isAdminActor && isOfficialAdminPhone(fallbackProfilePhone.e164);
-
-        if (isDuplicateOtherAccount || isHijackingAdminPhone) {
+        const isChangingPhone = !areSamePhoneNumber(previousPhoneE164, fallbackProfilePhone.e164);
+        if (!isChangingPhone) {
+          // Edição normal de perfil sem alteração real de telefone: não tocar em phone nem em phone_login_index
           delete sanitizedUpdates.phone;
           delete sanitizedUpdates.phoneE164;
         } else {
-          sanitizedUpdates.phone = fallbackProfilePhone.e164;
-          sanitizedUpdates.phoneE164 = fallbackProfilePhone.e164;
+          const isDuplicateOtherAccount = [...allUsers, ...professionals].some(
+            u => !u.isDeleted && u.id !== newUserId && areSamePhoneNumber(u.phone, fallbackProfilePhone.e164)
+          );
+          const isHijackingAdminPhone = !isAdminActor && isOfficialAdminPhone(fallbackProfilePhone.e164);
+
+          if (isDuplicateOtherAccount || isHijackingAdminPhone) {
+            delete sanitizedUpdates.phone;
+            delete sanitizedUpdates.phoneE164;
+            localRejectionMessage = isHijackingAdminPhone
+              ? 'Este número de telefone pertence à conta oficial da plataforma.'
+              : 'Este número de telefone já está associado a outra conta na plataforma.';
+          } else {
+            phoneActuallyChanged = true;
+            requestedNewPhoneE164 = fallbackProfilePhone.e164;
+            sanitizedUpdates.phone = fallbackProfilePhone.e164;
+            sanitizedUpdates.phoneE164 = fallbackProfilePhone.e164;
+          }
         }
       } else {
         // Reject invalid phone updates without corrupting existing profile phone
         delete sanitizedUpdates.phone;
         delete sanitizedUpdates.phoneE164;
+      }
+    }
+
+    const previousEmailLower = (currentUser.email || '').trim().toLowerCase();
+    const previousEmailCanonical = currentUser.emailCanonical;
+    const previousEmailHash = currentUser.emailHash;
+    let legacyGmailActuallyChanged = false;
+    let requestedNewLegacyGmail: string | null = null;
+
+    if (!isVerifiedGmailAccount && sanitizedUpdates.email !== undefined) {
+      const normalizedEmailInput = String(sanitizedUpdates.email || '').trim().toLowerCase();
+      if (!normalizedEmailInput || normalizedEmailInput === previousEmailLower) {
+        delete sanitizedUpdates.email;
+      } else if (isGmailLikeAddress(normalizedEmailInput)) {
+        const gmailCheck = validateStrictGmail(normalizedEmailInput);
+        if (!gmailCheck.valid) {
+          delete sanitizedUpdates.email;
+          localRejectionMessage =
+            localRejectionMessage || gmailCheck.errorMessage || 'Endereço Gmail inválido.';
+        } else if (!isAdminActor && isOfficialAdminGmail(gmailCheck.canonicalEmail)) {
+          delete sanitizedUpdates.email;
+          localRejectionMessage =
+            localRejectionMessage || 'Este endereço Gmail já está associado a outra conta na plataforma.';
+        } else {
+          const targetCanonical = gmailCheck.canonicalEmail;
+          const isDuplicateGmailLocal = [...allUsers, ...professionals].some(
+            u =>
+              !u.isDeleted &&
+              u.id !== newUserId &&
+              Boolean(u.email) &&
+              canonicalizeGmailForUniqueness(u.email) === targetCanonical
+          );
+          if (isDuplicateGmailLocal) {
+            delete sanitizedUpdates.email;
+            localRejectionMessage =
+              localRejectionMessage || 'Este endereço Gmail já está associado a outra conta na plataforma.';
+          } else {
+            legacyGmailActuallyChanged = true;
+            requestedNewLegacyGmail = gmailCheck.normalizedEmail;
+            sanitizedUpdates.email = gmailCheck.normalizedEmail;
+          }
+        }
+      } else {
+        sanitizedUpdates.email = normalizedEmailInput;
       }
     }
 
@@ -5718,25 +6669,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     setCurrentUser(updatedUser);
-
-    if (sanitizedUpdates.phoneE164 && auth.currentUser?.email) {
-      const fbEmail = auth.currentUser.email;
-      const isSynth = isSyntheticPhoneAuthEmail(fbEmail);
-      computePhoneIndexId(sanitizedUpdates.phoneE164).then(idxId => {
-        if (!idxId) return;
-        setDoc(
-          doc(db, 'phone_login_index', idxId),
-          {
-            uid: newUserId,
-            authMode: isSynth ? 'phone_synthetic' : 'legacy_email',
-            authEmail: fbEmail.toLowerCase(),
-            hasRealEmail: !isSynth || Boolean(getPublicUserEmail(updatedUser.email)),
-            updatedAt: nowIso
-          },
-          { merge: true }
-        ).catch(() => {});
-      }).catch(() => {});
-    }
 
     const isProOrDual = targetRole === 'profissional' ||
       updatedUser.accountType === 'duplo' ||
@@ -5843,24 +6775,284 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(stripSensitiveFields(updatedUser)));
 
       if (auth.currentUser) {
+        const atomicPromises: Promise<boolean>[] = [];
+
+        // Alteração efetiva de telefone: executa writeBatch atómico criando o novo índice,
+        // preservando authMode (verified_gmail nunca rebaixado), removendo o índice antigo do próprio UID
+        // e sincronizando phone/phoneE164/phoneHash; se o Firestore rejeitar, reverte o estado local.
+        if (phoneActuallyChanged && requestedNewPhoneE164 && auth.currentUser.email) {
+          const fbEmail = auth.currentUser.email;
+          const targetNewPhone = requestedNewPhoneE164;
+          const revertPhoneLocally = () => {
+            setCurrentUser(prev => {
+              if (prev.id !== newUserId) return prev;
+              const reverted = stripSensitiveFields({
+                ...prev,
+                phone: previousPhoneE164,
+                phoneE164: previousPhoneE164,
+                ...(previousPhoneHash ? { phoneHash: previousPhoneHash } : {})
+              });
+              safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(reverted));
+              return reverted;
+            });
+            setAllUsers(prev =>
+              prev.map(u =>
+                u.id === newUserId
+                  ? { ...u, phone: previousPhoneE164, phoneE164: previousPhoneE164 }
+                  : u
+              )
+            );
+            if (isProOrDual) {
+              setProfessionals(prev =>
+                prev.map(p =>
+                  p.id === newUserId
+                    ? { ...p, phone: previousPhoneE164, phoneE164: previousPhoneE164 }
+                    : p
+                )
+              );
+            }
+          };
+
+          atomicPromises.push(
+            (async () => {
+              try {
+                const newIdxId = await computePhoneIndexId(targetNewPhone);
+                const oldIdxId = previousPhoneE164 ? await computePhoneIndexId(previousPhoneE164) : null;
+                if (!newIdxId) {
+                  revertPhoneLocally();
+                  onResult?.({
+                    success: false,
+                    message: 'Não foi possível validar o novo número de telefone. Tente novamente.'
+                  });
+                  return false;
+                }
+
+                // Não consulta documentos de terceiros em phone_login_index (compatível com regra owner-only).
+                // A unicidade do novo número é garantida atomicamente pelas Firestore Rules no writeBatch abaixo:
+                // se `newIdxId` já pertencer a outra conta ativa/não expirada, todo o batch é rejeitado e o estado local é revertido.
+                let canDeleteOldIndex = false;
+                if (oldIdxId && oldIdxId !== newIdxId) {
+                  try {
+                    // Leitura estritamente do próprio índice do utilizador autenticado (preserva o antigo se não confirmado)
+                    const oldIdxSnap = await getDoc(doc(db, 'phone_login_index', oldIdxId));
+                    canDeleteOldIndex = oldIdxSnap.exists() && oldIdxSnap.data()?.uid === newUserId;
+                  } catch {
+                    canDeleteOldIndex = false;
+                  }
+                }
+
+                const phoneIndexPayload = buildPhoneIndexPayloadForProfileChange({
+                  uid: newUserId,
+                  fbEmail,
+                  publicEmail: getPublicUserEmail(updatedUser.email),
+                  isVerifiedGmailAccount,
+                  nowIso
+                });
+
+                const phoneBatch = writeBatch(db);
+                phoneBatch.set(doc(db, 'phone_login_index', newIdxId), phoneIndexPayload);
+                if (canDeleteOldIndex && oldIdxId) {
+                  phoneBatch.delete(doc(db, 'phone_login_index', oldIdxId));
+                }
+                phoneBatch.set(
+                  doc(db, 'users', newUserId),
+                  {
+                    phone: targetNewPhone,
+                    phoneE164: targetNewPhone,
+                    phoneHash: newIdxId,
+                    updatedAt: nowIso
+                  },
+                  { merge: true }
+                );
+                if (isProOrDual) {
+                  phoneBatch.set(
+                    doc(db, 'professionals', newUserId),
+                    {
+                      phone: targetNewPhone,
+                      phoneE164: targetNewPhone,
+                      phoneHash: newIdxId,
+                      updatedAt: nowIso
+                    },
+                    { merge: true }
+                  );
+                }
+                await phoneBatch.commit();
+                return true;
+              } catch (err) {
+                logFirestoreWarning(err, OperationType.UPDATE, `phone_login_index/${newUserId}`);
+                revertPhoneLocally();
+                onResult?.({
+                  success: false,
+                  message: 'Este número de telefone já está associado a outra conta na plataforma.'
+                });
+                return false;
+              }
+            })()
+          );
+        }
+
+        // Alteração efetiva de Gmail em conta antiga: garante unicidade atómica via email_uniqueness_index
+        if (legacyGmailActuallyChanged && requestedNewLegacyGmail) {
+          const targetNewGmail = requestedNewLegacyGmail;
+          const targetNewCanonical = canonicalizeGmailForUniqueness(targetNewGmail);
+          const revertEmailLocally = () => {
+            setCurrentUser(prev => {
+              if (prev.id !== newUserId) return prev;
+              const reverted = stripSensitiveFields({
+                ...prev,
+                email: previousEmailLower,
+                ...(previousEmailCanonical ? { emailCanonical: previousEmailCanonical } : {}),
+                ...(previousEmailHash ? { emailHash: previousEmailHash } : {})
+              });
+              safeStorageSet(`${LOCAL_STORAGE_KEY}_user`, JSON.stringify(reverted));
+              return reverted;
+            });
+            setAllUsers(prev =>
+              prev.map(u => (u.id === newUserId ? { ...u, email: previousEmailLower } : u))
+            );
+            if (isProOrDual) {
+              setProfessionals(prev =>
+                prev.map(p => (p.id === newUserId ? { ...p, email: previousEmailLower } : p))
+              );
+            }
+          };
+
+          atomicPromises.push(
+            (async () => {
+              try {
+                const newEmailIdxId = await computeEmailIndexId(targetNewCanonical);
+                const oldEmailIdxId =
+                  previousEmailLower && isGmailLikeAddress(previousEmailLower)
+                    ? await computeEmailIndexId(previousEmailLower)
+                    : null;
+                if (!newEmailIdxId) {
+                  revertEmailLocally();
+                  onResult?.({ success: false, message: 'Endereço Gmail inválido.' });
+                  return false;
+                }
+
+                let canDeleteOldEmailIndex = false;
+                if (oldEmailIdxId && oldEmailIdxId !== newEmailIdxId) {
+                  try {
+                    const oldEmailSnap = await getDoc(doc(db, 'email_uniqueness_index', oldEmailIdxId));
+                    canDeleteOldEmailIndex =
+                      oldEmailSnap.exists() &&
+                      oldEmailSnap.data()?.uid === newUserId &&
+                      oldEmailSnap.data()?.verificationState === 'legacy';
+                  } catch {
+                    canDeleteOldEmailIndex = false;
+                  }
+                }
+
+                const emailBatch = writeBatch(db);
+                emailBatch.set(
+                  doc(db, 'email_uniqueness_index', newEmailIdxId),
+                  buildLegacyEmailUniquenessIndexPayload({
+                    uid: newUserId,
+                    emailVerified: false,
+                    nowIso
+                  })
+                );
+                if (canDeleteOldEmailIndex && oldEmailIdxId) {
+                  emailBatch.delete(doc(db, 'email_uniqueness_index', oldEmailIdxId));
+                }
+                emailBatch.set(
+                  doc(db, 'users', newUserId),
+                  {
+                    email: targetNewGmail,
+                    emailCanonical: targetNewCanonical,
+                    emailHash: newEmailIdxId,
+                    updatedAt: nowIso
+                  },
+                  { merge: true }
+                );
+                if (isProOrDual) {
+                  emailBatch.set(
+                    doc(db, 'professionals', newUserId),
+                    {
+                      email: targetNewGmail,
+                      emailCanonical: targetNewCanonical,
+                      emailHash: newEmailIdxId,
+                      updatedAt: nowIso
+                    },
+                    { merge: true }
+                  );
+                }
+                await emailBatch.commit();
+                return true;
+              } catch (err) {
+                logFirestoreWarning(err, OperationType.UPDATE, `email_uniqueness_index/${newUserId}`);
+                revertEmailLocally();
+                onResult?.({
+                  success: false,
+                  message: 'Este endereço Gmail já está associado a outra conta na plataforma.'
+                });
+                return false;
+              }
+            })()
+          );
+        }
+
+        if (atomicPromises.length > 0) {
+          Promise.all(atomicPromises).then(results => {
+            if (results.every(Boolean)) {
+              onResult?.(
+                localRejectionMessage
+                  ? { success: false, message: localRejectionMessage }
+                  : { success: true }
+              );
+            }
+          });
+        } else if (onResult) {
+          onResult(
+            localRejectionMessage
+              ? { success: false, message: localRejectionMessage }
+              : { success: true }
+          );
+        }
+
         try {
+          // Se houve mudança de telefone ou Gmail legado, esses campos ficam exclusivamente nos writeBatch atómicos acima
+          const nonAtomicUpdates = { ...sanitizedUpdates };
+          if (phoneActuallyChanged) {
+            delete nonAtomicUpdates.phone;
+            delete nonAtomicUpdates.phoneE164;
+            delete nonAtomicUpdates.phoneHash;
+          }
+          if (legacyGmailActuallyChanged) {
+            delete nonAtomicUpdates.email;
+            delete nonAtomicUpdates.emailCanonical;
+            delete nonAtomicUpdates.emailHash;
+          }
+
           const userUpdatePayload = isAdminActor
-            ? { ...updatedUser, photoURL: updatedUser.avatar || '' }
+            ? {
+                ...updatedUser,
+                ...(phoneActuallyChanged ? { phone: previousPhoneE164, phoneE164: previousPhoneE164 } : {}),
+                ...(legacyGmailActuallyChanged ? { email: previousEmailLower } : {}),
+                photoURL: updatedUser.avatar || ''
+              }
             : {
-                ...sanitizedUpdates,
-                photoURL: (sanitizedUpdates.avatar ?? updatedUser.avatar) || '',
+                ...nonAtomicUpdates,
+                photoURL: (nonAtomicUpdates.avatar ?? updatedUser.avatar) || '',
                 updatedAt: nowIso
               };
 
-          setDoc(doc(db, 'users', newUserId), stripSensitiveFields(userUpdatePayload), { merge: true }).catch(err => {
-            logFirestoreWarning(err, OperationType.UPDATE, `users/${newUserId}`);
-          });
+          if (Object.keys(nonAtomicUpdates).length > 0 || (!phoneActuallyChanged && !legacyGmailActuallyChanged)) {
+            setDoc(doc(db, 'users', newUserId), stripSensitiveFields(userUpdatePayload), { merge: true }).catch(err => {
+              logFirestoreWarning(err, OperationType.UPDATE, `users/${newUserId}`);
+            });
+          }
 
           if (isProOrDual && syncedProProfile) {
             const proUpdatePayload = isAdminActor
-              ? syncedProProfile
+              ? {
+                  ...syncedProProfile,
+                  ...(phoneActuallyChanged ? { phone: previousPhoneE164, phoneE164: previousPhoneE164 } : {}),
+                  ...(legacyGmailActuallyChanged ? { email: previousEmailLower } : {})
+                }
               : {
-                  ...sanitizedUpdates,
+                  ...nonAtomicUpdates,
                   name: syncedProProfile.name,
                   avatar: syncedProProfile.avatar,
                   photoURL: syncedProProfile.photoURL,
@@ -5881,6 +7073,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch (err) {
           logFirestoreWarning(err, OperationType.UPDATE, `users/${newUserId}`);
         }
+      } else if (onResult) {
+        onResult(
+          localRejectionMessage
+            ? { success: false, message: localRejectionMessage }
+            : { success: true }
+        );
       }
     }
   };
@@ -7446,10 +8644,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       forceSyncWithFirestore,
       refreshWorkFeed,
       authLoading,
+      pendingEmailVerificationUser,
       isLoggedIn,
       setIsLoggedIn,
       loginUser,
       logoutUser,
+      checkAndFinalizeEmailVerificationAsync,
+      resendVerificationEmailAsync,
+      confirmEmailVerificationCodeAsync,
+      requestGmailPasswordResetAsync,
+      logoutPendingVerificationAsync,
       resetDemoData
     }}>
       {children}

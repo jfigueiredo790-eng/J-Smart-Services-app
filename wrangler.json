@@ -7,5 +7,10 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application"
+  },
+  "vars": {
+    "FIREBASE_PROJECT_ID": "tuned-xray-hxctm",
+    "FIREBASE_DATABASE_ID": "ai-studio-jsmartservices-dd54ef3d-8456-4336-a85a-7d7350f4594e",
+    "STRICT_WORKER_AUTH_ONLY": "false"
   }
 }

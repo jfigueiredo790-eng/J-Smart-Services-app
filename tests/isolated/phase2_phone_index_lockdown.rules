@@ -1,0 +1,980 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Security Primitives & Helpers
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'jfigueiredo790@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/administradores/$(request.auth.uid)) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+
+    // Separação inequívoca entre conta antiga (sem emailVerificationRequired == true) e nova conta verificada:
+    // - 0 get() quando o token Firebase Auth traz email_verified == true (curto-circuito)
+    // - Máx. 1 get() (via `let`) para contas antigas sem email_verified no token
+    function isLegacyOrVerifiedAccount() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        isLegacyAccountWithoutPendingEmailVerification()
+      );
+    }
+
+    function isLegacyAccountWithoutPendingEmailVerification() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let proPath = /databases/$(database)/documents/professionals/$(request.auth.uid);
+      return (
+        exists(userPath) &&
+        !(
+          'emailVerificationRequired' in get(userPath).data &&
+          get(userPath).data.emailVerificationRequired == true
+        )
+      ) || (
+        !exists(userPath) &&
+        exists(proPath) &&
+        !(
+          'emailVerificationRequired' in get(proPath).data &&
+          get(proPath).data.emailVerificationRequired == true
+        )
+      );
+    }
+
+    // Reclamação segura de reserva pendente expirada (> 72h no relógio autoritativo request.time):
+    // Contas legadas (sem verificationState == 'pending') e contas já confirmadas NUNCA perdem a reserva.
+    function isExpiredPendingIndex(idxData) {
+      let ownerPath = /databases/$(database)/documents/users/$(idxData.uid);
+      return 'verificationState' in idxData &&
+        idxData.verificationState == 'pending' &&
+        'pendingCreatedServerTimestamp' in idxData &&
+        idxData.pendingCreatedServerTimestamp is timestamp &&
+        request.time > idxData.pendingCreatedServerTimestamp + duration.value(72, 'h') &&
+        (
+          !exists(ownerPath) ||
+          (
+            'emailVerificationRequired' in get(ownerPath).data &&
+            get(ownerPath).data.emailVerificationRequired == true &&
+            (!('emailVerified' in get(ownerPath).data) || get(ownerPath).data.emailVerified == false) &&
+            (!('accountActivationStatus' in get(ownerPath).data) || get(ownerPath).data.accountActivationStatus == 'PENDING_EMAIL_VERIFICATION')
+          )
+        );
+    }
+
+    function isValidRequestStatus(status) {
+      return status in ['pendente', 'novamente_disponivel', 'aceito', 'em_negociacao', 'em_progresso', 'concluido', 'cancelado'];
+    }
+
+    function hasNoSecrets(data) {
+      return !('password' in data) && !('passwordHash' in data) && !('adminPin' in data) && !('otpCode' in data);
+    }
+
+    function isValidAngolaPhone(phone) {
+      return phone is string && phone.matches('^\\+244[0-9]{9}$');
+    }
+
+    function isValidGmailAddress(email) {
+      return email is string &&
+        email.size() >= 16 &&
+        email.size() <= 200 &&
+        email.matches('^[a-z0-9.]{6,30}@gmail\\.com$');
+    }
+
+    function isValidPhoneHashId(hashId) {
+      return hashId is string && hashId.matches('^ph_[a-f0-9]{64}$');
+    }
+
+    function isValidEmailHashId(hashId) {
+      return hashId is string && hashId.matches('^em_[a-f0-9]{64}$');
+    }
+
+    function isValidRecoveryRequestCreate(data, requestId) {
+      return hasNoSecrets(data) &&
+        data.keys().hasAll(['id', 'identifierType', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'submittedPhone', 'submittedEmail', 'identifierType', 'status', 'createdAt', 'updatedAt']) &&
+        data.id == requestId &&
+        data.status == 'pendente' &&
+        data.identifierType in ['phone', 'email', 'both'] &&
+        (('submittedPhone' in data) || ('submittedEmail' in data)) &&
+        (!('submittedPhone' in data) || isValidAngolaPhone(data.submittedPhone)) &&
+        (!('submittedEmail' in data) || (data.submittedEmail is string && data.submittedEmail.size() >= 5 && data.submittedEmail.size() <= 200 && data.submittedEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'))) &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function isChristmasCampaignWindow() {
+      return request.time >= timestamp.date(2026, 11, 1) && request.time < timestamp.date(2027, 2, 1);
+    }
+
+    function hasActiveProEntitlement() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let proPath = /databases/$(database)/documents/professionals/$(request.auth.uid);
+      return isAdmin() || (
+        isLegacyOrVerifiedAccount() && (
+          (exists(userPath) && hasActiveProEntitlementForDoc(get(userPath).data)) ||
+          (!exists(userPath) && exists(proPath) && hasActiveProEntitlementForDoc(get(proPath).data))
+        )
+      );
+    }
+
+    function hasActiveProEntitlementForDoc(uData) {
+      return !('blocked' in uData && uData.blocked == true) &&
+        !('isDeleted' in uData && uData.isDeleted == true) &&
+        (
+          // 1. Subscrição paga ativa (Timestamp autoritativo ou registo pago legado ativo)
+          ('planExpiresTimestamp' in uData &&
+            uData.planExpiresTimestamp is timestamp &&
+            uData.planExpiresTimestamp > request.time) ||
+          (!('planExpiresTimestamp' in uData) &&
+            'subscriptionPlan' in uData &&
+            uData.subscriptionPlan in ['plan_14d', 'plan_30d', 'plan_90d'] &&
+            'subscriptionStatus' in uData &&
+            uData.subscriptionStatus == 'ACTIVE') ||
+          // 2. Campanha Especial de Natal: Novembro 2026, Dezembro 2026 e Janeiro 2027 (até 31/01/2027)
+          isChristmasCampaignWindow() ||
+          // 3. Período gratuito adicional de 14 dias (01/02/2027 a 14/02/2027) para beneficiários da Campanha de Natal
+          (
+            request.time >= timestamp.date(2027, 2, 1) &&
+            request.time < timestamp.date(2027, 2, 15) &&
+            (!('trialDurationDays' in uData) || uData.trialDurationDays > 0) &&
+            (
+              ('christmasCampaignEligible' in uData && uData.christmasCampaignEligible == true) ||
+              ('createdAt' in uData && uData.createdAt is string && uData.createdAt < '2027-02-01T00:00:00.000Z')
+            )
+          ) ||
+          // 4. Período gratuito individual de 14 dias corridos para novos profissionais a partir de 01/02/2027
+          (
+            'trialStartServerTimestamp' in uData &&
+            uData.trialStartServerTimestamp is timestamp &&
+            (!('trialDurationDays' in uData) || uData.trialDurationDays == 14) &&
+            (uData.trialStartServerTimestamp + duration.value(14, 'd') > request.time)
+          )
+        );
+    }
+
+    function isValidNewAccountVerificationCreateFields(data) {
+      return (
+        !('emailVerificationRequired' in data) ||
+        data.emailVerificationRequired == false ||
+        (
+          data.emailVerificationRequired == true &&
+          isValidGmailAddress(data.email) &&
+          request.auth.token.email == data.email &&
+          'emailCanonical' in data &&
+          isValidGmailAddress(data.emailCanonical) &&
+          'phoneHash' in data &&
+          isValidPhoneHashId(data.phoneHash) &&
+          'emailHash' in data &&
+          isValidEmailHashId(data.emailHash) &&
+          getAfter(/databases/$(database)/documents/phone_login_index/$(data.phoneHash)).data.uid == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/email_uniqueness_index/$(data.emailHash)).data.uid == request.auth.uid &&
+          (!('emailVerified' in data) || data.emailVerified == false || request.auth.token.email_verified == true) &&
+          (!('accountActivationStatus' in data) || data.accountActivationStatus == 'PENDING_EMAIL_VERIFICATION' || (data.accountActivationStatus == 'ACTIVE' && request.auth.token.email_verified == true)) &&
+          (!('verified' in data) || data.verified == false || request.auth.token.email_verified == true) &&
+          (!('pendingCreatedServerTimestamp' in data) || data.pendingCreatedServerTimestamp == request.time)
+        )
+      );
+    }
+
+    function isValidVerificationFieldTransition(data, prev) {
+      let isNewVerificationAccount = 'emailVerificationRequired' in prev && prev.emailVerificationRequired == true;
+
+      let reqUnchanged = isNewVerificationAccount
+        ? ('emailVerificationRequired' in data && data.emailVerificationRequired == true)
+        : (!('emailVerificationRequired' in data) || data.emailVerificationRequired == false);
+
+      let tsUnchanged = !('pendingCreatedServerTimestamp' in prev)
+        ? !('pendingCreatedServerTimestamp' in data)
+        : ('pendingCreatedServerTimestamp' in data && data.pendingCreatedServerTimestamp == prev.pendingCreatedServerTimestamp);
+
+      let canonicalUnchanged = isNewVerificationAccount
+        ? (!('emailCanonical' in prev) || ('emailCanonical' in data && data.emailCanonical == prev.emailCanonical))
+        : (!('emailCanonical' in data) || isValidGmailAddress(data.emailCanonical));
+
+      let emailImmutableForVerifiedAccount = !isNewVerificationAccount ||
+        !('email' in prev) ||
+        ('email' in data && data.email == prev.email);
+
+      let emailHashValid = isNewVerificationAccount
+        ? (!('emailHash' in prev) || ('emailHash' in data && data.emailHash == prev.emailHash))
+        : (!('emailHash' in data) || isValidEmailHashId(data.emailHash));
+
+      let emailVerifiedValid = isNewVerificationAccount
+        ? (
+            ('emailVerified' in prev && 'emailVerified' in data && data.emailVerified == prev.emailVerified) ||
+            ('emailVerified' in data && data.emailVerified == true && request.auth.token.email_verified == true)
+          )
+        : (
+            !('emailVerified' in data) ||
+            ('emailVerified' in prev && data.emailVerified == prev.emailVerified) ||
+            (data.emailVerified == true && request.auth.token.email_verified == true)
+          );
+
+      let activationStatusValid = isNewVerificationAccount
+        ? (
+            ('accountActivationStatus' in prev && 'accountActivationStatus' in data && data.accountActivationStatus == prev.accountActivationStatus) ||
+            (
+              'accountActivationStatus' in prev &&
+              prev.accountActivationStatus == 'PENDING_EMAIL_VERIFICATION' &&
+              'accountActivationStatus' in data &&
+              data.accountActivationStatus == 'ACTIVE' &&
+              request.auth.token.email_verified == true
+            )
+          )
+        : (
+            !('accountActivationStatus' in data) ||
+            ('accountActivationStatus' in prev && data.accountActivationStatus == prev.accountActivationStatus)
+          );
+
+      // Contas antigas (sem emailVerificationRequired == true e não bloqueadas) mantêm permissão legítima para
+      // verified: false/ausente -> true (ex.: ativação Cliente -> Conta Dupla).
+      // Novas contas pendentes NUNCA podem marcar verified == true sem token email_verified == true.
+      let verifiedFlagValid = !('verified' in data) ||
+        ('verified' in prev && data.verified == prev.verified) ||
+        (!isNewVerificationAccount && data.verified == true && !('blocked' in prev && prev.blocked == true)) ||
+        (data.verified == true && request.auth.token.email_verified == true);
+
+      return reqUnchanged && tsUnchanged && canonicalUnchanged && emailImmutableForVerifiedAccount && emailHashValid && emailVerifiedValid && activationStatusValid && verifiedFlagValid;
+    }
+
+    // Permite exclusivamente REVOGAR/RESTRINGIR um período gratuito (nunca alargar) durante a transição
+    // inicial PENDING_EMAIL_VERIFICATION -> ACTIVE quando trial_claims já regista utilização prévia.
+    function isPendingActivationTrialRevocation(data, prev) {
+      return 'emailVerificationRequired' in prev &&
+        prev.emailVerificationRequired == true &&
+        'accountActivationStatus' in prev &&
+        prev.accountActivationStatus == 'PENDING_EMAIL_VERIFICATION' &&
+        'accountActivationStatus' in data &&
+        data.accountActivationStatus == 'ACTIVE' &&
+        request.auth.token.email_verified == true &&
+        (!('trialDurationDays' in data) || data.trialDurationDays == 0) &&
+        (!('freeTrialConsumed' in data) || data.freeTrialConsumed == true) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus == 'EXPIRED' || ('subscriptionStatus' in prev && data.subscriptionStatus == prev.subscriptionStatus)) &&
+        (!('trialEndsAt' in data) || (data.trialEndsAt is string && data.trialEndsAt.size() <= 64));
+    }
+
+    function isValidUserCreate(data, userId) {
+      return hasNoSecrets(data) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+        isValidAngolaPhone(data.phone) &&
+        (!('phoneE164' in data) || isValidAngolaPhone(data.phoneE164)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('role' in data) || data.role in ['cliente', 'profissional']) &&
+        (!('walletBalanceKz' in data) || data.walletBalanceKz == 0) &&
+        (!('blocked' in data) || data.blocked == false) &&
+        (!('isDeleted' in data) || data.isDeleted == false) &&
+        (!('adminSubRole' in data)) &&
+        (!('subscriptionPlan' in data) || data.subscriptionPlan == 'free_trial') &&
+        (!('planExpiresAt' in data)) &&
+        (!('planExpiresTimestamp' in data)) &&
+        (!('planStartedAt' in data)) &&
+        (!('trialDurationDays' in data) || data.trialDurationDays in [0, 14]) &&
+        (!('trialStartServerTimestamp' in data) || data.trialStartServerTimestamp == request.time) &&
+        (!('freeTrialCanonicalUid' in data) || data.freeTrialCanonicalUid == userId) &&
+        (!('christmasCampaignEligible' in data) || (data.christmasCampaignEligible is bool && (data.christmasCampaignEligible == false || isChristmasCampaignWindow()))) &&
+        (!('id' in data) || data.id == userId) &&
+        isValidNewAccountVerificationCreateFields(data);
+    }
+
+    function isValidClientToDualActivation(data, prev, userId) {
+      return prev.accountType == 'cliente' &&
+        data.accountType == 'duplo' &&
+        isValidVerificationFieldTransition(data, prev) &&
+        (!('role' in data) || data.role in ['cliente', 'profissional']) &&
+        (!('adminSubRole' in data) || ('adminSubRole' in prev && data.adminSubRole == prev.adminSubRole)) &&
+        (!('walletBalanceKz' in data) || ('walletBalanceKz' in prev && data.walletBalanceKz == prev.walletBalanceKz)) &&
+        (!('blocked' in data) || ('blocked' in prev && data.blocked == prev.blocked)) &&
+        (!('accountStatus' in data) || ('accountStatus' in prev && data.accountStatus == prev.accountStatus)) &&
+        (!('isDeleted' in data) || ('isDeleted' in prev && data.isDeleted == prev.isDeleted)) &&
+        (!('planStartedAt' in data) || ('planStartedAt' in prev && data.planStartedAt == prev.planStartedAt)) &&
+        (!('planExpiresAt' in data) || ('planExpiresAt' in prev && data.planExpiresAt == prev.planExpiresAt)) &&
+        (!('planExpiresTimestamp' in data) || ('planExpiresTimestamp' in prev && data.planExpiresTimestamp == prev.planExpiresTimestamp)) &&
+        (!('subscriptionPlan' in data) || data.subscriptionPlan == 'free_trial' || ('subscriptionPlan' in prev && data.subscriptionPlan == prev.subscriptionPlan)) &&
+        (!('experienceVerified' in data) || ('experienceVerified' in prev && data.experienceVerified == prev.experienceVerified)) &&
+        (!('freeTrialCanonicalUid' in data) || data.freeTrialCanonicalUid == userId) &&
+        (
+          (
+            ('professionalActivatedAt' in prev || 'trialStartDate' in prev || ('freeTrialConsumed' in prev && prev.freeTrialConsumed == true)) &&
+            (!('professionalActivatedAt' in data) || ('professionalActivatedAt' in prev && data.professionalActivatedAt == prev.professionalActivatedAt)) &&
+            (!('trialStartDate' in data) || ('trialStartDate' in prev && data.trialStartDate == prev.trialStartDate)) &&
+            (!('trialEndsAt' in data) || ('trialEndsAt' in prev && data.trialEndsAt == prev.trialEndsAt)) &&
+            (!('trialDurationDays' in data) || ('trialDurationDays' in prev && data.trialDurationDays == prev.trialDurationDays)) &&
+            (!('trialStartServerTimestamp' in data) || ('trialStartServerTimestamp' in prev && data.trialStartServerTimestamp == prev.trialStartServerTimestamp)) &&
+            (!('christmasCampaignEligible' in data) || ('christmasCampaignEligible' in prev && data.christmasCampaignEligible == prev.christmasCampaignEligible))
+          ) ||
+          (
+            !('professionalActivatedAt' in prev) &&
+            !('trialStartDate' in prev) &&
+            !('freeTrialConsumed' in prev) &&
+            (!('trialDurationDays' in data) || data.trialDurationDays in [0, 14]) &&
+            (!('trialStartServerTimestamp' in data) || data.trialStartServerTimestamp == request.time) &&
+            (!('christmasCampaignEligible' in data) || (data.christmasCampaignEligible is bool && (data.christmasCampaignEligible == false || isChristmasCampaignWindow())))
+          )
+        );
+    }
+
+    function isValidUserUpdate(data, prev, userId) {
+      let phoneChanged = 'phone' in prev && 'phone' in data && data.phone != prev.phone;
+      let legacyGmailChanged = !('emailVerificationRequired' in prev && prev.emailVerificationRequired == true) &&
+        'email' in data &&
+        (!('email' in prev) || data.email != prev.email) &&
+        isValidGmailAddress(data.email);
+
+      return hasNoSecrets(data) &&
+        isValidVerificationFieldTransition(data, prev) &&
+        (!('name' in data) || (data.name is string && data.name.size() > 0 && data.name.size() <= 120)) &&
+        (!('phone' in data) || (('phone' in prev && data.phone == prev.phone) || isValidAngolaPhone(data.phone))) &&
+        (!('phoneE164' in data) || (('phoneE164' in prev && data.phoneE164 == prev.phoneE164) || isValidAngolaPhone(data.phoneE164))) &&
+        (!phoneChanged || ('phoneHash' in data && isValidPhoneHashId(data.phoneHash) && getAfter(/databases/$(database)/documents/phone_login_index/$(data.phoneHash)).data.uid == request.auth.uid)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!legacyGmailChanged || ('emailHash' in data && isValidEmailHashId(data.emailHash) && getAfter(/databases/$(database)/documents/email_uniqueness_index/$(data.emailHash)).data.uid == request.auth.uid)) &&
+        (
+          isValidClientToDualActivation(data, prev, userId) ||
+          (
+            (!('role' in data) || data.role == prev.role || (prev.accountType == 'duplo' && data.role in ['cliente', 'profissional'])) &&
+            (!('accountType' in data) || data.accountType == prev.accountType) &&
+            (!('adminSubRole' in data) || ('adminSubRole' in prev && data.adminSubRole == prev.adminSubRole)) &&
+            (!('walletBalanceKz' in data) || ('walletBalanceKz' in prev && data.walletBalanceKz == prev.walletBalanceKz)) &&
+            (!('blocked' in data) || ('blocked' in prev && data.blocked == prev.blocked)) &&
+            (!('accountStatus' in data) || ('accountStatus' in prev && data.accountStatus == prev.accountStatus)) &&
+            (!('isDeleted' in data) || ('isDeleted' in prev && data.isDeleted == prev.isDeleted)) &&
+            (!('subscriptionPlan' in data) || ('subscriptionPlan' in prev && data.subscriptionPlan == prev.subscriptionPlan)) &&
+            (!('planStartedAt' in data) || ('planStartedAt' in prev && data.planStartedAt == prev.planStartedAt)) &&
+            (!('planExpiresAt' in data) || ('planExpiresAt' in prev && data.planExpiresAt == prev.planExpiresAt)) &&
+            (!('planExpiresTimestamp' in data) || ('planExpiresTimestamp' in prev && data.planExpiresTimestamp == prev.planExpiresTimestamp)) &&
+            (!('trialStartDate' in data) || ('trialStartDate' in prev && data.trialStartDate == prev.trialStartDate)) &&
+            (!('trialEndsAt' in data) || ('trialEndsAt' in prev && data.trialEndsAt == prev.trialEndsAt) || isPendingActivationTrialRevocation(data, prev)) &&
+            (!('trialDurationDays' in data) || ('trialDurationDays' in prev && data.trialDurationDays == prev.trialDurationDays) || isPendingActivationTrialRevocation(data, prev)) &&
+            (!('trialStartServerTimestamp' in data) || ('trialStartServerTimestamp' in prev && data.trialStartServerTimestamp == prev.trialStartServerTimestamp)) &&
+            (!('professionalActivatedAt' in data) || ('professionalActivatedAt' in prev && data.professionalActivatedAt == prev.professionalActivatedAt)) &&
+            (!('christmasCampaignEligible' in data) || ('christmasCampaignEligible' in prev && data.christmasCampaignEligible == prev.christmasCampaignEligible)) &&
+            (!('christmasCampaignEndsAt' in data) || ('christmasCampaignEndsAt' in prev && data.christmasCampaignEndsAt == prev.christmasCampaignEndsAt)) &&
+            (!('freeTrialCanonicalUid' in data) || ('freeTrialCanonicalUid' in prev && data.freeTrialCanonicalUid == prev.freeTrialCanonicalUid)) &&
+            (!('freeTrialConsumed' in data) || ('freeTrialConsumed' in prev && data.freeTrialConsumed == prev.freeTrialConsumed) || isPendingActivationTrialRevocation(data, prev)) &&
+            (!('subscriptionStatus' in data) || ('subscriptionStatus' in prev && data.subscriptionStatus == prev.subscriptionStatus) || isPendingActivationTrialRevocation(data, prev)) &&
+            (!('experienceVerified' in data) || ('experienceVerified' in prev && data.experienceVerified == prev.experienceVerified))
+          )
+        );
+    }
+
+    function isValidPublicPro(data) {
+      return !('email' in data) &&
+        !('emailCanonical' in data) &&
+        !('emailHash' in data) &&
+        !('phone' in data) &&
+        !('phoneE164' in data) &&
+        !('phoneHash' in data) &&
+        !('documentNumber' in data) &&
+        !('walletBalanceKz' in data) &&
+        !('password' in data) &&
+        !('passwordHash' in data) &&
+        !('adminPin' in data) &&
+        !('proofUrl' in data) &&
+        !('proofFileName' in data) &&
+        !('proofFileType' in data) &&
+        !('proofNote' in data) &&
+        !('paymentMethod' in data) &&
+        !('iban' in data) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+        (!('categories' in data) || (data.categories is list && data.categories.size() <= 50));
+    }
+
+    // Preserva a elegibilidade da Campanha de Natal validada pelo servidor no momento do registo
+    // (ex.: registado em 31/01/2027 e confirmado em 01/02/2027), sem permitir que o utilizador a forje.
+    function hasPersistedChristmasEligibility(proId) {
+      let proPath = /databases/$(database)/documents/professionals/$(proId);
+      let userPath = /databases/$(database)/documents/users/$(proId);
+      return (
+        exists(proPath) &&
+        'christmasCampaignEligible' in get(proPath).data &&
+        get(proPath).data.christmasCampaignEligible == true
+      ) || (
+        exists(userPath) &&
+        'christmasCampaignEligible' in get(userPath).data &&
+        get(userPath).data.christmasCampaignEligible == true
+      );
+    }
+
+    function isValidPublicProCreate(data, proId) {
+      return isValidPublicPro(data) &&
+        (!('subscriptionPlan' in data) || data.subscriptionPlan == 'free_trial') &&
+        !('planExpiresAt' in data) &&
+        !('planExpiresTimestamp' in data) &&
+        !('planStartedAt' in data) &&
+        (!('trialDurationDays' in data) || data.trialDurationDays in [0, 14]) &&
+        (!('christmasCampaignEligible' in data) || (data.christmasCampaignEligible is bool && (data.christmasCampaignEligible == false || isChristmasCampaignWindow() || hasPersistedChristmasEligibility(proId)))) &&
+        (!('blocked' in data) || data.blocked == false) &&
+        (!('isDeleted' in data) || data.isDeleted == false);
+    }
+
+    function isValidPublicProUpdate(data, prev) {
+      return isValidPublicPro(data) &&
+        (!('subscriptionPlan' in data) || ('subscriptionPlan' in prev && data.subscriptionPlan == prev.subscriptionPlan)) &&
+        (!('planStartedAt' in data) || ('planStartedAt' in prev && data.planStartedAt == prev.planStartedAt)) &&
+        (!('planExpiresAt' in data) || ('planExpiresAt' in prev && data.planExpiresAt == prev.planExpiresAt)) &&
+        (!('planExpiresTimestamp' in data) || ('planExpiresTimestamp' in prev && data.planExpiresTimestamp == prev.planExpiresTimestamp)) &&
+        (!('trialStartDate' in data) || ('trialStartDate' in prev && data.trialStartDate == prev.trialStartDate)) &&
+        (!('trialEndsAt' in data) || ('trialEndsAt' in prev && data.trialEndsAt == prev.trialEndsAt)) &&
+        (!('trialDurationDays' in data) || ('trialDurationDays' in prev && data.trialDurationDays == prev.trialDurationDays)) &&
+        (!('professionalActivatedAt' in data) || ('professionalActivatedAt' in prev && data.professionalActivatedAt == prev.professionalActivatedAt)) &&
+        (!('christmasCampaignEligible' in data) || ('christmasCampaignEligible' in prev && data.christmasCampaignEligible == prev.christmasCampaignEligible)) &&
+        (!('christmasCampaignEndsAt' in data) || ('christmasCampaignEndsAt' in prev && data.christmasCampaignEndsAt == prev.christmasCampaignEndsAt)) &&
+        (!('freeTrialConsumed' in data) || ('freeTrialConsumed' in prev && data.freeTrialConsumed == prev.freeTrialConsumed)) &&
+        (!('subscriptionStatus' in data) || ('subscriptionStatus' in prev && data.subscriptionStatus == prev.subscriptionStatus)) &&
+        (!('blocked' in data) || ('blocked' in prev && data.blocked == prev.blocked)) &&
+        (!('isDeleted' in data) || ('isDeleted' in prev && data.isDeleted == prev.isDeleted)) &&
+        (!('experienceVerified' in data) || ('experienceVerified' in prev && data.experienceVerified == prev.experienceVerified));
+    }
+
+    function isValidPhoneLoginIndex(data) {
+      return hasNoSecrets(data) &&
+        !('phone' in data) &&
+        !('phoneE164' in data) &&
+        !('name' in data) &&
+        !('documentNumber' in data) &&
+        data.keys().hasAll(['uid', 'authMode']) &&
+        data.keys().hasOnly([
+          'uid',
+          'authMode',
+          'authEmail',
+          'hasRealEmail',
+          'verificationState',
+          'pendingCreatedServerTimestamp',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+        data.authMode in ['phone_synthetic', 'legacy_email', 'verified_gmail'] &&
+        (!('authEmail' in data) || (data.authEmail is string && data.authEmail.size() <= 200)) &&
+        (!('hasRealEmail' in data) || data.hasRealEmail is bool) &&
+        (!('verificationState' in data) || data.verificationState in ['legacy', 'pending', 'verified']) &&
+        (!('pendingCreatedServerTimestamp' in data) || data.pendingCreatedServerTimestamp is timestamp) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidPhoneIndexCreate(data) {
+      return isValidPhoneLoginIndex(data) &&
+        data.uid == request.auth.uid &&
+        (
+          (
+            data.authMode == 'verified_gmail' &&
+            'verificationState' in data &&
+            data.verificationState == 'pending' &&
+            'pendingCreatedServerTimestamp' in data &&
+            data.pendingCreatedServerTimestamp == request.time &&
+            'authEmail' in data &&
+            data.authEmail == request.auth.token.email
+          ) ||
+          (
+            data.authMode == 'verified_gmail' &&
+            'verificationState' in data &&
+            data.verificationState == 'verified' &&
+            request.auth.token.email_verified == true &&
+            'authEmail' in data &&
+            data.authEmail == request.auth.token.email
+          ) ||
+          (
+            data.authMode in ['phone_synthetic', 'legacy_email'] &&
+            (!('verificationState' in data) || data.verificationState == 'legacy')
+          )
+        );
+    }
+
+    function isValidPhoneIndexOwnerUpdate(data, prev) {
+      return isValidPhoneLoginIndex(data) &&
+        prev.uid == request.auth.uid &&
+        data.uid == request.auth.uid &&
+        // Protege authMode: uma conta 'verified_gmail' nunca pode ser rebaixada para 'legacy_email' ou 'phone_synthetic'
+        (!('authMode' in prev) || prev.authMode != 'verified_gmail' || data.authMode == 'verified_gmail') &&
+        (!('verificationState' in prev) || prev.verificationState != 'verified' || ('verificationState' in data && data.verificationState == 'verified')) &&
+        (!('verificationState' in prev) || prev.verificationState != 'legacy' || !('verificationState' in data) || data.verificationState in ['legacy', 'verified']) &&
+        (!('verificationState' in data) || data.verificationState != 'verified' || ('verificationState' in prev && prev.verificationState == 'verified') || request.auth.token.email_verified == true) &&
+        (!('pendingCreatedServerTimestamp' in data) || ('pendingCreatedServerTimestamp' in prev && data.pendingCreatedServerTimestamp == prev.pendingCreatedServerTimestamp));
+    }
+
+    function isValidEmailUniquenessIndex(data) {
+      return hasNoSecrets(data) &&
+        !('email' in data) &&
+        !('phone' in data) &&
+        !('name' in data) &&
+        data.keys().hasAll(['uid', 'verificationState']) &&
+        data.keys().hasOnly(['uid', 'verificationState', 'pendingCreatedServerTimestamp', 'updatedAt']) &&
+        data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+        data.verificationState in ['legacy', 'pending', 'verified'] &&
+        (data.verificationState != 'pending' || ('pendingCreatedServerTimestamp' in data && data.pendingCreatedServerTimestamp is timestamp)) &&
+        (!('pendingCreatedServerTimestamp' in data) || data.pendingCreatedServerTimestamp is timestamp) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidEmailIndexCreateOrReclaim(data) {
+      return isValidEmailUniquenessIndex(data) &&
+        data.uid == request.auth.uid &&
+        data.verificationState == 'pending' &&
+        'pendingCreatedServerTimestamp' in data &&
+        data.pendingCreatedServerTimestamp == request.time;
+    }
+
+    function isValidEmailIndexOwnerBackfill(data) {
+      return isValidEmailUniquenessIndex(data) &&
+        data.uid == request.auth.uid &&
+        !('pendingCreatedServerTimestamp' in data) &&
+        (
+          (data.verificationState == 'verified' && request.auth.token.email_verified == true) ||
+          (data.verificationState == 'legacy' && isLegacyAccountWithoutPendingEmailVerification())
+        );
+    }
+
+    function isValidEmailIndexOwnerVerifyUpdate(data, prev) {
+      return isValidEmailUniquenessIndex(data) &&
+        prev.uid == request.auth.uid &&
+        data.uid == request.auth.uid &&
+        (!('pendingCreatedServerTimestamp' in prev)
+          ? !('pendingCreatedServerTimestamp' in data)
+          : ('pendingCreatedServerTimestamp' in data && data.pendingCreatedServerTimestamp == prev.pendingCreatedServerTimestamp)) &&
+        (
+          (data.verificationState == 'verified' && request.auth.token.email_verified == true) ||
+          (prev.verificationState == 'legacy' && data.verificationState == 'legacy' && isLegacyAccountWithoutPendingEmailVerification())
+        );
+    }
+
+    function isValidServiceRequest(data) {
+      return hasNoSecrets(data) &&
+        !('clientPhone' in data) &&
+        data.keys().hasAll(['title', 'categoryId', 'province', 'clientId']) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        data.categoryId is string && data.categoryId.size() <= 128 &&
+        data.province is string && data.province.size() <= 100 &&
+        data.clientId is string && data.clientId.size() <= 128 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
+        (!('status' in data) || isValidRequestStatus(data.status));
+    }
+
+    function isValidChatMessage(data) {
+      return hasNoSecrets(data) &&
+        data.text is string && data.text.size() <= 2000 &&
+        data.senderId is string && data.senderId.size() <= 128 &&
+        'participants' in data && data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 10;
+    }
+
+    function isValidPaidPlanAndPrice(data) {
+      return data.planId in ['plan_14d', 'plan_30d', 'plan_90d'] && (
+        (data.planId == 'plan_14d' && data.amountKz == 1500) ||
+        (data.planId == 'plan_30d' && data.amountKz == 3000) ||
+        (data.planId == 'plan_90d' && data.amountKz == 8000)
+      );
+    }
+
+    function isValidWalletTxCreate(data) {
+      return hasNoSecrets(data) &&
+        data.userId is string && data.userId == request.auth.uid &&
+        data.amountKz is number && data.amountKz > 0 && data.amountKz <= 100000000 &&
+        data.status == 'pendente' &&
+        data.type in ['deposit', 'payment', 'withdrawal'] &&
+        (!('reviewedBy' in data)) &&
+        (!('reviewedAt' in data)) &&
+        (!('subscriptionStartedAt' in data)) &&
+        (!('subscriptionExpiresAt' in data)) &&
+        (data.type != 'payment' || !('planId' in data) || isValidPaidPlanAndPrice(data)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500));
+    }
+
+    function isValidWorkPost(data) {
+      return hasNoSecrets(data) &&
+        data.professionalId is string && data.professionalId.size() <= 128 &&
+        data.description is string && data.description.size() > 0 && data.description.size() <= 2000 &&
+        (!('likedBy' in data) || (data.likedBy is list && data.likedBy.size() <= 5000));
+    }
+
+    // --- USER PROFILES (Private PII — owner short-circuit before isAdmin()) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.id == request.auth.uid) || isAdmin();
+      allow create: if isValidId(userId) && ((isOwner(userId) && isValidUserCreate(incoming(), userId)) || isAdmin());
+      allow update: if isValidId(userId) && ((isOwner(userId) && isValidUserUpdate(incoming(), existing(), userId)) || isAdmin());
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // --- PROFESSIONALS PRIVATE PROFILES (Private PII & Subscription State) ---
+    match /professionals/{proId} {
+      allow get: if isValidId(proId) && (isOwner(proId) || isAdmin());
+      allow list: if (isSignedIn() && resource.data.id == request.auth.uid) || isAdmin();
+      allow create: if isValidId(proId) && ((isOwner(proId) && isValidUserCreate(incoming(), proId)) || isAdmin());
+      allow update: if isValidId(proId) && ((isOwner(proId) && isValidUserUpdate(incoming(), existing(), proId)) || isAdmin());
+      allow delete: if isValidId(proId) && isAdmin();
+    }
+
+    // --- PUBLIC PROFESSIONALS DIRECTORY (PII-Free Search Catalog — reads preserved, writes require verified/legacy account) ---
+    match /professionals_public/{proId} {
+      allow get: if isValidId(proId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(proId) && ((isOwner(proId) && isLegacyOrVerifiedAccount() && isValidPublicProCreate(incoming(), proId)) || isAdmin());
+      allow update: if isValidId(proId) && ((isOwner(proId) && isLegacyOrVerifiedAccount() && isValidPublicProUpdate(incoming(), existing())) || isAdmin());
+      allow delete: if isValidId(proId) && isAdmin();
+    }
+
+    // --- STRICTLY PRIVATE HASHED PHONE LOGIN INDEX (Phase 2 Lockdown: zero public/third-party get; Worker reads privately via Service Account) ---
+    match /phone_login_index/{phoneHash} {
+      allow get: if isValidId(phoneHash) && phoneHash.matches('^ph_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && resource != null && resource.data.uid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(phoneHash) && phoneHash.matches('^ph_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && isValidPhoneIndexCreate(incoming())) ||
+        (isAdmin() && isValidPhoneLoginIndex(incoming()))
+      );
+      allow update: if isValidId(phoneHash) && phoneHash.matches('^ph_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && isValidPhoneIndexOwnerUpdate(incoming(), existing())) ||
+        (isSignedIn() && isExpiredPendingIndex(existing()) && isValidPhoneIndexCreate(incoming())) ||
+        (isAdmin() && isValidPhoneLoginIndex(incoming()))
+      );
+      // Permite apenas ao proprietário autenticado e ativo (legado ou verificado) remover o seu próprio índice
+      // antigo durante alteração atómica de telefone; contas pendentes e terceiros nunca podem eliminar índices.
+      allow delete: if isValidId(phoneHash) && phoneHash.matches('^ph_[a-f0-9]{16,64}$') && (
+        (isLegacyOrVerifiedAccount() && existing().uid == request.auth.uid) ||
+        isAdmin()
+      );
+    }
+
+    // --- STRICTLY PRIVATE HASHED EMAIL UNIQUENESS INDEX (Zero third-party read; blind claim + legacy/verified backfill + >72h expired pending reclaim) ---
+    match /email_uniqueness_index/{emailHash} {
+      allow get: if isValidId(emailHash) && emailHash.matches('^em_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && resource != null && resource.data.uid == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(emailHash) && emailHash.matches('^em_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && (isValidEmailIndexCreateOrReclaim(incoming()) || isValidEmailIndexOwnerBackfill(incoming()))) ||
+        (isAdmin() && isValidEmailUniquenessIndex(incoming()))
+      );
+      allow update: if isValidId(emailHash) && emailHash.matches('^em_[a-f0-9]{16,64}$') && (
+        (isSignedIn() && isValidEmailIndexOwnerVerifyUpdate(incoming(), existing())) ||
+        (isSignedIn() && isExpiredPendingIndex(existing()) && isValidEmailIndexCreateOrReclaim(incoming())) ||
+        (isAdmin() && isValidEmailUniquenessIndex(incoming()))
+      );
+      allow delete: if isValidId(emailHash) && emailHash.matches('^em_[a-f0-9]{16,64}$') && (
+        (isLegacyAccountWithoutPendingEmailVerification() && existing().uid == request.auth.uid && existing().verificationState == 'legacy') ||
+        isAdmin()
+      );
+    }
+
+    // --- ACCOUNT RECOVERY REQUESTS (Write-Only Public Submission, Strictly Admin-Only Read/Manage — Preserved for Legacy Accounts) ---
+    match /account_recovery_requests/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(requestId) &&
+        requestId.matches('^rec_[a-zA-Z0-9_\\-]{8,64}$') &&
+        isValidRecoveryRequestCreate(incoming(), requestId);
+      allow update: if isValidId(requestId) && isAdmin() && hasNoSecrets(incoming());
+      allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // --- ANTI-DUPLICATE FREE TRIAL CLAIMS ---
+    match /trial_claims/{claimId} {
+      allow get: if isValidId(claimId) && (isLegacyOrVerifiedAccount() || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(claimId) && ((isLegacyOrVerifiedAccount() &&
+        incoming().claimedBy == request.auth.uid &&
+        (!('trialDurationDays' in incoming()) || incoming().trialDurationDays in [0, 14])) || isAdmin());
+      allow update, delete: if isValidId(claimId) && isAdmin();
+    }
+
+    // --- ADMINISTRATORS & IMMUTABLE AUDIT LOGS ---
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(adminId) && isAdmin();
+    }
+
+    match /administradores/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(adminId) && isAdmin();
+    }
+
+    match /admin_audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && incoming().adminId is string && incoming().action is string && incoming().action.size() <= 200;
+      allow update, delete: if false;
+    }
+
+    // --- SERVICE REQUESTS (Exclusivity & Participant Privacy — Protected from Unverified New Accounts) ---
+    match /service_requests/{requestId} {
+      allow get: if isValidId(requestId) && (
+        (isLegacyOrVerifiedAccount() && (
+          existing().clientId == request.auth.uid ||
+          existing().professionalId == request.auth.uid ||
+          existing().status in ['pendente', 'novamente_disponivel']
+        )) ||
+        isAdmin()
+      );
+      allow list: if (
+        isLegacyOrVerifiedAccount() && (
+          resource.data.clientId == request.auth.uid ||
+          resource.data.professionalId == request.auth.uid ||
+          resource.data.status in ['pendente', 'novamente_disponivel']
+        )
+      ) || isAdmin();
+      allow create: if isValidId(requestId) && isValidServiceRequest(incoming()) && (
+        (
+          isLegacyOrVerifiedAccount() &&
+          incoming().clientId == request.auth.uid &&
+          (!('status' in incoming()) || incoming().status in ['pendente', 'aceito'])
+        ) ||
+        isAdmin()
+      );
+
+      allow update: if isValidId(requestId) && isValidServiceRequest(incoming()) && (
+        (
+          isLegacyOrVerifiedAccount() &&
+          !(existing().status in ['concluido', 'cancelado']) &&
+          incoming().clientId == existing().clientId &&
+          (
+            (
+              existing().status in ['pendente', 'novamente_disponivel'] &&
+              incoming().status == 'aceito' &&
+              incoming().professionalId == request.auth.uid &&
+              existing().clientId != request.auth.uid &&
+              hasActiveProEntitlement() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'isReopened', 'acceptedAt', 'professionalId', 'professionalName', 'professionalAvatar', 'commissionAmountKz', 'netProAmountKz', 'updatedAt'])
+            ) ||
+            (
+              incoming().status == 'novamente_disponivel' &&
+              (existing().clientId == request.auth.uid || existing().professionalId == request.auth.uid) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'isReopened', 'reopenedAt', 'previousProId', 'previousProName', 'cancellationReason', 'professionalId', 'professionalName', 'professionalAvatar', 'updatedAt'])
+            ) ||
+            (
+              (existing().clientId == request.auth.uid || existing().professionalId == request.auth.uid) &&
+              incoming().professionalId == existing().professionalId &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'budgetKz', 'completedAt', 'cancelledAt', 'cancelledBy', 'cancellationReason', 'hasReview', 'updatedAt'])
+            )
+          )
+        ) ||
+        isAdmin()
+      );
+
+      allow delete: if isValidId(requestId) && ((isLegacyOrVerifiedAccount() && existing().clientId == request.auth.uid && existing().status == 'pendente') || isAdmin());
+    }
+
+    // --- CHAT MESSAGES & CONVERSATIONS (Strictly Private Participants — Protected from Unverified New Accounts) ---
+    match /chat_messages/{messageId} {
+      allow get: if isValidId(messageId) && (
+        (isLegacyOrVerifiedAccount() && (
+          existing().senderId == request.auth.uid ||
+          existing().receiverId == request.auth.uid ||
+          ('participants' in existing() && request.auth.uid in existing().participants)
+        )) ||
+        isAdmin()
+      );
+      allow list: if (
+        isLegacyOrVerifiedAccount() && (
+          resource.data.senderId == request.auth.uid ||
+          resource.data.receiverId == request.auth.uid ||
+          ('participants' in resource.data && request.auth.uid in resource.data.participants)
+        )
+      ) || isAdmin();
+      allow create: if isValidId(messageId) && isValidChatMessage(incoming()) && (
+        (
+          isLegacyOrVerifiedAccount() &&
+          incoming().senderId == request.auth.uid &&
+          request.auth.uid in incoming().participants
+        ) ||
+        isAdmin()
+      );
+
+      allow update: if isValidId(messageId) && (
+        (
+          isLegacyOrVerifiedAccount() &&
+          (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid || ('participants' in existing() && request.auth.uid in existing().participants)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readBy', 'status', 'updatedAt'])
+        ) ||
+        isAdmin()
+      );
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && ((isLegacyOrVerifiedAccount() && 'participants' in existing() && request.auth.uid in existing().participants) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && 'participants' in resource.data && request.auth.uid in resource.data.participants) || isAdmin();
+      allow create: if isValidId(conversationId) && ((isLegacyOrVerifiedAccount() && 'participants' in incoming() && incoming().participants is list && incoming().participants.size() <= 10 && request.auth.uid in incoming().participants) || isAdmin());
+      allow update: if isValidId(conversationId) && ((isLegacyOrVerifiedAccount() && 'participants' in existing() && request.auth.uid in existing().participants) || isAdmin());
+      allow delete: if isValidId(conversationId) && isAdmin();
+    }
+
+    // --- REVIEWS & RATINGS (Catalog read preserved; creation requires verified/legacy account) ---
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(reviewId) && (
+        (
+          isLegacyOrVerifiedAccount() &&
+          incoming().clientId == request.auth.uid &&
+          incoming().rating is number && incoming().rating >= 1 && incoming().rating <= 5 &&
+          (!('comment' in incoming()) || (incoming().comment is string && incoming().comment.size() <= 1000))
+        ) ||
+        isAdmin()
+      );
+      allow update, delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    // --- WALLET TRANSACTIONS & SUBSCRIPTION PAYMENT PROOFS (Strictly Private: Owner + Admin Only, Blocked for Unverified New Accounts) ---
+    match /wallet_transactions/{txId} {
+      allow get: if isValidId(txId) && ((isLegacyOrVerifiedAccount() && existing().userId == request.auth.uid) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(txId) && ((isLegacyOrVerifiedAccount() && isValidWalletTxCreate(incoming())) || isAdmin());
+      allow update, delete: if isValidId(txId) && isAdmin();
+    }
+
+    // --- RECOVERY OTPs (Server-Only / Blocked from Client SDK) ---
+    match /recovery_otps/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // --- WORK POSTS & FEED (Catalog read preserved; publishing/reacting/deleting requires verified/legacy account) ---
+    match /posts/{postId} {
+      allow get: if isValidId(postId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(postId) && ((isLegacyOrVerifiedAccount() && isValidWorkPost(incoming()) && incoming().professionalId == request.auth.uid && hasActiveProEntitlement()) || isAdmin());
+      allow update: if isValidId(postId) && isValidWorkPost(incoming()) && (
+        (
+          isLegacyOrVerifiedAccount() && (
+            (existing().professionalId == request.auth.uid && incoming().professionalId == existing().professionalId && hasActiveProEntitlement()) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy', 'reactions'])
+          )
+        ) ||
+        isAdmin()
+      );
+      allow delete: if isValidId(postId) && ((isLegacyOrVerifiedAccount() && existing().professionalId == request.auth.uid) || isAdmin());
+    }
+
+    match /work_feed_posts/{postId} {
+      allow get: if isValidId(postId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(postId) && ((isLegacyOrVerifiedAccount() && isValidWorkPost(incoming()) && incoming().professionalId == request.auth.uid && hasActiveProEntitlement()) || isAdmin());
+      allow update: if isValidId(postId) && isValidWorkPost(incoming()) && (
+        (
+          isLegacyOrVerifiedAccount() && (
+            (existing().professionalId == request.auth.uid && incoming().professionalId == existing().professionalId && hasActiveProEntitlement()) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy', 'reactions'])
+          )
+        ) ||
+        isAdmin()
+      );
+      allow delete: if isValidId(postId) && ((isLegacyOrVerifiedAccount() && existing().professionalId == request.auth.uid) || isAdmin());
+    }
+
+    // --- NOTIFICATIONS ---
+    match /app_notifications/{notifId} {
+      allow get: if isValidId(notifId) && ((isLegacyOrVerifiedAccount() && (existing().userId == request.auth.uid || existing().userId in ['all', 'pro_all', 'client_all'])) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && (resource.data.userId == request.auth.uid || resource.data.userId in ['all', 'pro_all', 'client_all'])) || isAdmin();
+      allow create: if isValidId(notifId) && ((isLegacyOrVerifiedAccount() && incoming().type != 'comunicado_jsmart' && incoming().title is string && incoming().title.size() <= 200 && incoming().message is string && incoming().message.size() <= 1000) || isAdmin());
+      allow update: if isValidId(notifId) && ((isLegacyOrVerifiedAccount() && existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read'])) || isAdmin());
+      allow delete: if isValidId(notifId) && isAdmin();
+    }
+
+    // --- CATEGORIES & SERVICES (Public Catalog PII-Free) ---
+    match /categories/{catId} {
+      allow get: if isValidId(catId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if isValidId(catId) && isAdmin();
+    }
+
+    match /servicos/{serviceId} {
+      allow get: if isValidId(serviceId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if isValidId(serviceId) && isAdmin();
+    }
+
+    // --- REPORTS & SUPPORT TICKETS ---
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && ((isLegacyOrVerifiedAccount() && existing().reporterId == request.auth.uid) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && resource.data.reporterId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(reportId) && ((isLegacyOrVerifiedAccount() && incoming().reporterId == request.auth.uid && incoming().status == 'pendente') || isAdmin());
+      allow update, delete: if isValidId(reportId) && isAdmin();
+    }
+
+    match /support_tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && ((isLegacyOrVerifiedAccount() && existing().reporterId == request.auth.uid) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && resource.data.reporterId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(ticketId) && ((isLegacyOrVerifiedAccount() && incoming().reporterId == request.auth.uid) || isAdmin());
+      allow update, delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // --- LEGACY BLUEPRINT COLLECTIONS (Hardened to Owner/Admin Only) ---
+    match /clientes/{clientId} {
+      allow get: if isValidId(clientId) && (isOwner(clientId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(clientId) && ((isOwner(clientId) && hasNoSecrets(incoming())) || isAdmin());
+      allow update, delete: if isValidId(clientId) && isAdmin();
+    }
+
+    match /profissionais/{proId} {
+      allow get: if isValidId(proId) && (isOwner(proId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isValidId(proId) && isAdmin();
+    }
+
+    match /pedidos/{requestId} {
+      allow get: if isValidId(requestId) && ((isLegacyOrVerifiedAccount() && existing().clientId == request.auth.uid) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && resource.data.clientId == request.auth.uid) || isAdmin();
+      allow create, update, delete: if isValidId(requestId) && isAdmin();
+    }
+
+    match /pagamentos/{paymentId} {
+      allow get: if isValidId(paymentId) && ((isLegacyOrVerifiedAccount() && existing().userId == request.auth.uid) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create, update, delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    match /avaliacoes/{reviewId} {
+      allow get: if isValidId(reviewId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    match /mensagens/{messageId} {
+      allow get: if isValidId(messageId) && ((isLegacyOrVerifiedAccount() && (existing().senderId == request.auth.uid || existing().receiverId == request.auth.uid)) || isAdmin());
+      allow list: if (isLegacyOrVerifiedAccount() && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid)) || isAdmin();
+      allow create, update, delete: if isValidId(messageId) && isAdmin();
+    }
+
+    // --- PLATFORM SETTINGS (No Admin PIN/Secrets Permitted) ---
+    match /platform_settings/{settingId} {
+      allow get: if isValidId(settingId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update: if isValidId(settingId) && isAdmin() && hasNoSecrets(incoming());
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // --- CONNECTION CHECK ---
+    match /test/connection {
+      allow read: if isSignedIn();
+    }
+  }
+}

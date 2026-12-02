@@ -1,0 +1,26 @@
+{
+  "name": "jsmart-cloud-run-auth",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated minimal Google Cloud Run authentication microservice using Application Default Credentials (ADC) without static JSON private keys for J Smart Services Angola.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "firebase-admin": "^13.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.2"
+  }
+}

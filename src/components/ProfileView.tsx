@@ -100,6 +100,7 @@ export const ProfileView: React.FC = () => {
   const [selectedCategories, setSelectedCategories] = useState<string[]>(initialCategories);
 
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [profileError, setProfileError] = useState('');
   const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [photoFeedback, setPhotoFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -226,6 +227,8 @@ export const ProfileView: React.FC = () => {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setPhoneError('');
+    setProfileError('');
+    setSavedSuccess(false);
 
     const fullPhone = buildFullAngolaPhone(phoneDigits);
     const validatedPhone = validateStrictAngolaPhone(fullPhone);
@@ -250,24 +253,34 @@ export const ProfileView: React.FC = () => {
     }
 
     const finalAvatar = avatar || currentUser.avatar || '';
-    updateUserProfile({
-      name,
-      phone: validatedPhone.e164,
-      phoneE164: validatedPhone.e164,
-      gender,
-      email,
-      province,
-      documentNumber: documentNumber.trim(),
-      ...(currentUser.role === 'admin' ? { accountType } : {}),
-      avatar: finalAvatar,
-      photoURL: finalAvatar,
-      categories: selectedCategories,
-      bio,
-      experienceYears: Math.max(0, Number(experienceYears) || 0),
-      hourlyRateKz: Number(hourlyRateKz)
-    });
-    setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 3000);
+    const isVerifiedGmailAccount = currentUser.emailVerificationRequired === true && currentUser.role !== 'admin';
+    updateUserProfile(
+      {
+        name,
+        ...(phoneChanged ? { phone: validatedPhone.e164, phoneE164: validatedPhone.e164 } : {}),
+        gender,
+        ...(isVerifiedGmailAccount ? {} : { email: email.trim().toLowerCase() }),
+        province,
+        documentNumber: documentNumber.trim(),
+        ...(currentUser.role === 'admin' ? { accountType } : {}),
+        avatar: finalAvatar,
+        photoURL: finalAvatar,
+        categories: selectedCategories,
+        bio,
+        experienceYears: Math.max(0, Number(experienceYears) || 0),
+        hourlyRateKz: Number(hourlyRateKz)
+      },
+      res => {
+        if (res.success) {
+          setProfileError('');
+          setSavedSuccess(true);
+          setTimeout(() => setSavedSuccess(false), 3000);
+        } else {
+          setSavedSuccess(false);
+          setProfileError(res.message || 'Não foi possível atualizar o perfil devido a um conflito de dados.');
+        }
+      }
+    );
   };
 
   const toggleProAvailability = () => {
@@ -634,6 +647,13 @@ export const ProfileView: React.FC = () => {
           </div>
         )}
 
+        {profileError && (
+          <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3 rounded-xl text-xs font-bold mb-4 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{profileError}</span>
+          </div>
+        )}
+
         <form onSubmit={handleSave} className="space-y-4">
           
           {/* Foto de Perfil (Abrir Galeria) */}
@@ -764,13 +784,31 @@ export const ProfileView: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-500 mb-1">Email</label>
+              <label className="block text-xs font-bold text-slate-500 mb-1 flex items-center justify-between">
+                <span>Email</span>
+                {currentUser.emailVerificationRequired === true && currentUser.role !== 'admin' && (
+                  <span className="text-[10px] font-extrabold text-emerald-700">Gmail verificado</span>
+                )}
+              </label>
               <input 
                 type="email" 
                 value={email} 
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full text-xs p-3 rounded-xl border border-slate-200 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                readOnly={currentUser.emailVerificationRequired === true && currentUser.role !== 'admin'}
+                onChange={(e) => {
+                  if (currentUser.emailVerificationRequired === true && currentUser.role !== 'admin') return;
+                  setEmail(e.target.value);
+                }}
+                className={`w-full text-xs p-3 rounded-xl border border-slate-200 font-medium focus:ring-2 focus:ring-emerald-500 focus:outline-none ${
+                  currentUser.emailVerificationRequired === true && currentUser.role !== 'admin'
+                    ? 'bg-slate-100 text-slate-600 cursor-not-allowed'
+                    : ''
+                }`}
               />
+              {currentUser.emailVerificationRequired === true && currentUser.role !== 'admin' && (
+                <p className="text-[10px] text-slate-500 mt-1">
+                  O Gmail verificado está protegido para recuperação segura da conta. O login continua por telefone (+244).
+                </p>
+              )}
             </div>
           </div>
 

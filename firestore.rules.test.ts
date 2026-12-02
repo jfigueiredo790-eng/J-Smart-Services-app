@@ -117,7 +117,7 @@ describe('J Smart Services Security Rules & General Update Verification', () => 
     expect(rulesText).toContain("(data.planId == 'plan_90d' && data.amountKz == 8000)");
     expect(rulesText).toContain("!('reviewedBy' in data)");
     expect(rulesText).toContain("!('subscriptionExpiresAt' in data)");
-    expect(rulesText).toContain('allow get: if isValidId(txId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));');
+    expect(rulesText).toContain('allow get: if isValidId(txId) && ((isLegacyOrVerifiedAccount() && existing().userId == request.auth.uid) || isAdmin());');
     expect(rulesText).toContain('allow update, delete: if isValidId(txId) && isAdmin();');
   });
 

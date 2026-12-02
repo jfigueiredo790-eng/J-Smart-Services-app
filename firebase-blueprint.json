@@ -356,12 +356,26 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
-        "authMode": { "type": "string", "enum": ["phone_synthetic", "legacy_email"] },
+        "authMode": { "type": "string", "enum": ["phone_synthetic", "legacy_email", "verified_gmail"] },
         "authEmail": { "type": "string", "maxLength": 200 },
         "hasRealEmail": { "type": "boolean" },
+        "verificationState": { "type": "string", "enum": ["legacy", "pending", "verified"] },
+        "pendingCreatedServerTimestamp": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["uid", "authMode"]
+    },
+    "EmailUniquenessIndex": {
+      "title": "EmailUniquenessIndex",
+      "description": "Índice hash estritamente privado (SHA-256 do Gmail canónico) para garantir unicidade global 1 Gmail = 1 conta sem expor e-mails",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "verificationState": { "type": "string", "enum": ["legacy", "pending", "verified"] },
+        "pendingCreatedServerTimestamp": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "verificationState"]
     },
     "AccountRecoveryRequest": {
       "title": "AccountRecoveryRequest",
@@ -503,6 +517,10 @@
     "/phone_login_index/{phoneHash}": {
       "schema": { "$ref": "#/entities/PhoneLoginIndex" },
       "description": "Índice hash privado para autenticação por telefone e prevenção de duplicados"
+    },
+    "/email_uniqueness_index/{emailHash}": {
+      "schema": { "$ref": "#/entities/EmailUniquenessIndex" },
+      "description": "Índice hash estritamente privado para unicidade global de Gmail (sem exposição de e-mails a terceiros)"
     },
     "/account_recovery_requests/{requestId}": {
       "schema": { "$ref": "#/entities/AccountRecoveryRequest" },

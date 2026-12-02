@@ -7,11 +7,14 @@ export interface AuthModalVisibilityInput {
   isLoggedIn: boolean;
   showAuthModal: boolean;
   hasResetPasswordFlow: boolean;
+  hasPendingEmailVerification?: boolean;
+  hasVerifyEmailActionFlow?: boolean;
 }
 
 export interface SessionLoadingScreenInput {
   authLoading: boolean;
   hasResetPasswordFlow: boolean;
+  hasVerifyEmailActionFlow?: boolean;
 }
 
 /**
@@ -21,22 +24,26 @@ export interface SessionLoadingScreenInput {
  */
 export function shouldShowSessionLoadingScreen({
   authLoading,
-  hasResetPasswordFlow
+  hasResetPasswordFlow,
+  hasVerifyEmailActionFlow = false
 }: SessionLoadingScreenInput): boolean {
-  return authLoading && !hasResetPasswordFlow;
+  return authLoading && !hasResetPasswordFlow && !hasVerifyEmailActionFlow;
 }
 
 /**
  * Determines whether the AuthModal should be displayed.
- * Guarantees the login screen NEVER appears while Firebase Auth is still checking persistence.
+ * Guarantees the login screen NEVER appears while Firebase Auth is still checking persistence,
+ * while a new account is awaiting Gmail confirmation, or during an action-code flow.
  */
 export function shouldShowAuthModal({
   authLoading,
   isLoggedIn,
   showAuthModal,
-  hasResetPasswordFlow
+  hasResetPasswordFlow,
+  hasPendingEmailVerification = false,
+  hasVerifyEmailActionFlow = false
 }: AuthModalVisibilityInput): boolean {
-  if (authLoading || hasResetPasswordFlow) {
+  if (authLoading || hasResetPasswordFlow || hasPendingEmailVerification || hasVerifyEmailActionFlow) {
     return false;
   }
   return !isLoggedIn || showAuthModal;
@@ -50,7 +57,9 @@ export function hasExplicitNavigationTarget(search: string, hash: string): boole
   const params = new URLSearchParams(search || '');
   const normalizedHash = (hash || '').toLowerCase();
 
-  if (params.get('mode') === 'resetPassword' && params.get('oobCode')) return true;
+  if ((params.get('mode') === 'resetPassword' || params.get('mode') === 'verifyEmail') && params.get('oobCode')) {
+    return true;
+  }
   if (params.get('recoveryReset') === '1') return true;
   if (params.get('admin') === 'true' || params.get('page') === 'admin' || normalizedHash.includes('admin')) {
     return true;
