@@ -29,7 +29,7 @@ interface ProfessionalDetailModalProps {
 }
 
 export const ProfessionalDetailModal: React.FC<ProfessionalDetailModalProps> = ({ pro, onClose, onRequestService }) => {
-  const { reviews, categories, setActiveTab, setActiveChatRequestId, requests, currentUser, switchRole, setIsReviewModalOpen, setReviewingRequestId } = useApp();
+  const { reviews, categories, setActiveTab, setActiveChatRequestId, requests, currentUser, switchRole, setIsReviewModalOpen, setReviewingRequestId, subscriptionsEnabled } = useApp();
   const [copiedProfileLink, setCopiedProfileLink] = React.useState(false);
 
   const handleShareProfile = async () => {
@@ -45,7 +45,7 @@ export const ProfessionalDetailModal: React.FC<ProfessionalDetailModalProps> = (
     }
   };
 
-  const proPlan = getProPlanStatus(pro);
+  const proPlan = getProPlanStatus(pro, subscriptionsEnabled);
 
   // Reviews for this professional
   const proReviews = reviews.filter(r => r.professionalId === pro.id);

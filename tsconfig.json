@@ -26,6 +26,7 @@
   "exclude": [
     "node_modules",
     "dist",
-    "cloud-run-auth"
+    "cloud-run-auth",
+    "cloudRunAdcAuth.test.ts"
   ]
 }

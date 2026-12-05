@@ -29,7 +29,7 @@ interface PlanPaymentModalProps {
 }
 
 export const PlanPaymentModal: React.FC<PlanPaymentModalProps> = ({ planKey, onClose, onSuccess }) => {
-  const { currentUser, submitPaymentWithProof, platformSettings } = useApp();
+  const { currentUser, submitPaymentWithProof, platformSettings, subscriptionsEnabled } = useApp();
   const [paymentMethod, setPaymentMethod] = useState<'express' | 'iban'>('express');
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -199,6 +199,8 @@ export const PlanPaymentModal: React.FC<PlanPaymentModalProps> = ({ planKey, onC
     }
     void handleSubmit();
   };
+
+  if (!subscriptionsEnabled) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">

@@ -1,14 +1,21 @@
 import { AppNotification, User } from '../types';
+import { GLOBAL_SUBSCRIPTIONS_ACTIVE } from './planUtils';
 
 /**
  * Validates whether a notification is relevant and accessible for a given user
- * considering their role (Cliente, Profissional, Admin) and active mode (for dual-role users).
+ * considering their role (Cliente, Profissional, Admin), active mode (for dual-role users),
+ * and whether subscription billing is currently enabled.
  */
-export const isNotificationForUser = (notif: AppNotification, user: User): boolean => {
+export const isNotificationForUser = (
+  notif: AppNotification,
+  user: User,
+  options?: { subscriptionsEnabled?: boolean }
+): boolean => {
   if (!user) return false;
 
   const activeRole = user.role; // 'cliente' | 'profissional' | 'admin'
   const accountType = user.accountType || (user.role === 'admin' ? 'admin' : user.role === 'profissional' ? 'profissional' : 'cliente');
+  const subscriptionsEnabled = options?.subscriptionsEnabled ?? GLOBAL_SUBSCRIPTIONS_ACTIVE;
 
   // 1. ADMINISTRATOR ROLE
   if (activeRole === 'admin' || user.role === 'admin') {
@@ -33,14 +40,17 @@ export const isNotificationForUser = (notif: AppNotification, user: User): boole
     if (activeRole !== 'cliente') return false;
   }
 
-  // 3. EXCLUSIVE NOTIFICATION TYPES
+  // 3. EXCLUSIVE NOTIFICATION TYPES (trial / plan expiration)
   const proExclusiveTypes = ['trial_aviso', 'plano_expira'];
   if (proExclusiveTypes.includes(notif.type)) {
+    // Quando as subscrições estão suspensas, suprimir avisos de expiração ou exigência de renovação
+    // preservando os registos históricos intactos na base de dados.
+    if (!subscriptionsEnabled) return false;
     if (accountType === 'cliente') return false;
     if (activeRole !== 'profissional') return false;
   }
 
-  // 4. CONTENT KEYWORD PROTECTION FOR CLIENTS
+  // 4. CONTENT KEYWORD PROTECTION FOR CLIENTS & SUSPENDED SUBSCRIPTIONS
   const lowerContent = (notif.title + ' ' + notif.message).toLowerCase();
   const isProPlanKeyword = 
     lowerContent.includes('período gratuito de 30 dias') ||
@@ -50,6 +60,16 @@ export const isNotificationForUser = (notif: AppNotification, user: User): boole
     lowerContent.includes('assinatura profissional') ||
     lowerContent.includes('renovação de plano profissional') ||
     lowerContent.includes('pacote liberado pela administração');
+
+  const isPaymentDemandKeyword =
+    lowerContent.includes('subscrição profissional expirou') ||
+    lowerContent.includes('período gratuito de 14 dias terminou') ||
+    lowerContent.includes('escolha um plano de subscrição') ||
+    lowerContent.includes('renovar o seu plano');
+
+  if (!subscriptionsEnabled && isPaymentDemandKeyword) {
+    return false;
+  }
 
   if (isProPlanKeyword) {
     if (accountType === 'cliente') return false;

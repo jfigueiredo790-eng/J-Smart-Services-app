@@ -128,6 +128,7 @@ function MainContent() {
     isTestSuiteOpen,
     setIsTestSuiteOpen,
     isRulesModalOpen,
+    subscriptionsEnabled,
     setIsRulesModalOpen,
     isSubExpiredModalOpen,
     setIsSubExpiredModalOpen,
@@ -268,8 +269,8 @@ function MainContent() {
         // 2. Modo de Disponibilidade (🟢 Disponível vs 🔴 Indisponível)
         if (pro.status === 'ocupado') return false;
 
-        // 3. Plano Ativo ou Período Gratuito
-        const planStatus = getProPlanStatus(pro);
+        // 3. Plano Ativo, Período Gratuito ou Modo Gratuito Global (subscrições suspensas)
+        const planStatus = getProPlanStatus(pro, subscriptionsEnabled);
         if (!planStatus.isActive) return false;
 
         // 4. Category match
@@ -300,7 +301,7 @@ function MainContent() {
         return true;
       })
       .sort((a, b) => b.rating - a.rating);
-  }, [professionals, selectedCategory, selectedProvince, searchQuery, categories]);
+  }, [professionals, selectedCategory, selectedProvince, searchQuery, categories, subscriptionsEnabled]);
 
   // Filter requests for 'requests' tab (Organização em 6 estados) — memoized
   const [requestFilter, setRequestFilter] = useState<'todos' | 'pendentes' | 'aceitos' | 'novamente_disponivel' | 'concluidos' | 'cancelados'>('todos');
@@ -1077,7 +1078,7 @@ function MainContent() {
           </Suspense>
         )}
 
-        {isSubExpiredModalOpen && (
+        {subscriptionsEnabled && isSubExpiredModalOpen && (
           <Suspense fallback={null}>
             <SubscriptionExpiredModal
               isOpen={isSubExpiredModalOpen}

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useApp } from '../context/AppContext';
 import { 
   X, 
   HelpCircle, 
@@ -21,6 +22,7 @@ interface HelpSupportModalProps {
 }
 
 export const HelpSupportModal: React.FC<HelpSupportModalProps> = ({ onClose }) => {
+  const { subscriptionsEnabled } = useApp();
   const [activeTab, setActiveTab] = useState<'faq' | 'contact' | 'terms'>('faq');
   const [ticketSent, setTicketSent] = useState(false);
   const [messageText, setMessageText] = useState('');
@@ -30,10 +32,15 @@ export const HelpSupportModal: React.FC<HelpSupportModalProps> = ({ onClose }) =
       q: 'Como funciona a Conta Única (Cliente + Profissional)?',
       a: 'A J Smart Services permite usar a mesma conta para procurar profissionais como Cliente e oferecer serviços como Profissional. Pode alternar de modo a qualquer momento no topo da aplicação com apenas 1 clique.'
     },
-    {
-      q: 'Como funciona a Campanha Especial de Natal e o Período Gratuito de 14 dias?',
-      a: 'Todos os profissionais e contas duplas têm 3 meses 100% gratuitos durante a Campanha Especial de Natal (Novembro 2026, Dezembro 2026 e Janeiro 2027, até 31/01/2027). A partir de 01/02/2027, os beneficiários da campanha recebem +14 dias gratuitos (01/02 a 14/02/2027) e novos profissionais que entrarem ou ativarem perfil profissional a partir de 01/02/2027 recebem 14 dias corridos gratuitos a contar da ativação (1 vez por conta, sem reinício).'
-    },
+    subscriptionsEnabled
+      ? {
+          q: 'Como funciona a Campanha Especial de Natal e o Período Gratuito de 14 dias?',
+          a: 'Todos os profissionais e contas duplas têm 3 meses 100% gratuitos durante a Campanha Especial de Natal (Novembro 2026, Dezembro 2026 e Janeiro 2027, até 31/01/2027). A partir de 01/02/2027, os beneficiários da campanha recebem +14 dias gratuitos (01/02 a 14/02/2027) e novos profissionais que entrarem ou ativarem perfil profissional a partir de 01/02/2027 recebem 14 dias corridos gratuitos a contar da ativação (1 vez por conta, sem reinício).'
+        }
+      : {
+          q: 'É necessário pagar subscrição para trabalhar como profissional?',
+          a: 'Não. As subscrições estão temporariamente suspensas na J Smart Services Angola. Todos os profissionais e contas duplas podem receber pedidos, responder a clientes, conversar no chat e publicar trabalhos no feed de forma 100% gratuita e sem comissões.'
+        },
     {
       q: 'Como funciona o sistema de negociação e pagamento dos serviços?',
       a: 'O cliente não paga o serviço através da J Smart Services. O preço surge como "💰 Preço: A combinar" e é negociado diretamente entre cliente e profissional através do chat. Após o acordo e realização do trabalho, o cliente paga diretamente ao profissional (em dinheiro, transferência ou Express), sem qualquer comissão retida pela plataforma.'
@@ -229,7 +236,9 @@ export const HelpSupportModal: React.FC<HelpSupportModalProps> = ({ onClose }) =
               <div className="p-4 bg-slate-950 rounded-2xl border border-slate-800 space-y-2">
                 <h4 className="font-extrabold text-emerald-400 text-xs">2. Direitos e Deveres do Profissional</h4>
                 <p className="text-[11px] text-slate-400">
-                  Durante a Campanha Especial de Natal (Novembro 2026 a 31 de Janeiro de 2027), todos os profissionais e contas duplas utilizam gratuitamente todas as funcionalidades profissionais. A partir de 01/02/2027, aplica-se o período gratuito de 14 dias corridos (01/02 a 14/02/2027 para beneficiários da campanha, ou 14 dias a partir da data de ativação para novos profissionais, 1 vez por conta sem reinício). Após o término, devem ativar uma subscrição paga — Semanal (14 dias — 1.500 Kz), Mensal (30 dias — 3.000 Kz) ou Trimestral (90 dias — 8.000 Kz), sem qualquer comissão sobre serviços. Em caso de expiração, apenas as funcionalidades profissionais são suspensas até à renovação, mantendo 100% intactos os dados, publicações, conversas, avaliações e todas as funções de Cliente nas contas duplas.
+                  {subscriptionsEnabled
+                    ? 'Durante a Campanha Especial de Natal (Novembro 2026 a 31 de Janeiro de 2027), todos os profissionais e contas duplas utilizam gratuitamente todas as funcionalidades profissionais. A partir de 01/02/2027, aplica-se o período gratuito de 14 dias corridos (01/02 a 14/02/2027 para beneficiários da campanha, ou 14 dias a partir da data de ativação para novos profissionais, 1 vez por conta sem reinício). Após o término, devem ativar uma subscrição paga — Semanal (14 dias — 1.500 Kz), Mensal (30 dias — 3.000 Kz) ou Trimestral (90 dias — 8.000 Kz), sem qualquer comissão sobre serviços. Em caso de expiração, apenas as funcionalidades profissionais são suspensas até à renovação, mantendo 100% intactos os dados, publicações, conversas, avaliações e todas as funções de Cliente nas contas duplas.'
+                    : 'As subscrições encontram-se temporariamente suspensas na J Smart Services Angola. Todos os profissionais e contas duplas utilizam gratuitamente todas as funcionalidades profissionais, sem cobrança de subscrições nem comissões sobre os serviços prestados. O histórico de contas, avaliações, publicações e pagamentos anteriores permanece integralmente preservado.'}
                 </p>
               </div>
 

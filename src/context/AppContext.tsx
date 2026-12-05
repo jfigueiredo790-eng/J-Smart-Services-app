@@ -33,7 +33,8 @@ import {
   getProPlanStatus,
   validateProAction,
   getPlanDisplayInfo,
-  isValidPaidPlanKey
+  isValidPaidPlanKey,
+  areSubscriptionsEnabled
 } from '../utils/planUtils';
 import { isNotificationForUser } from '../utils/notificationUtils';
 import { 
@@ -208,6 +209,7 @@ interface AppContextType {
   reports: UserReport[];
   auditLogs: AdminAuditLog[];
   platformSettings: PlatformSettings;
+  subscriptionsEnabled: boolean;
   workFeedPosts: WorkFeedPost[];
 
   // Work Feed & Subscription Prompt Actions
@@ -586,7 +588,8 @@ const DEFAULT_SETTINGS: PlatformSettings = {
   adminBankName: 'Banco BCI (Banco de Comércio e Indústria)',
   adminIban: 'AO06 0005 0000 6605 5740 1019 7',
   adminProvince: 'Icolo e Bengo',
-  adminCity: 'Centralidade do Sequele'
+  adminCity: 'Centralidade do Sequele',
+  subscriptionsEnabled: false
 };
 
 const toPublicProData = (pro: Partial<User & ProfessionalProfile>): Record<string, any> => {
@@ -845,6 +848,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return DEFAULT_SETTINGS;
   });
 
+  // Configuração administrativa global: subscrições suspensas por defeito (strict opt-in === true)
+  const subscriptionsEnabled = areSubscriptionsEnabled(platformSettings);
+
   const [codeOfConductRules, setCodeOfConductRules] = useState<CodeOfConductSection[]>(() => {
     const saved = safeStorageGet(`${LOCAL_STORAGE_KEY}_code_of_conduct`);
     if (saved) {
@@ -883,7 +889,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         userId: 'pro_all',
         targetRoleScope: 'profissional',
         title: '📢 Comunicado Oficial J Smart Services',
-        message: 'Novos profissionais contam com 30 dias (1 mês) totalmente grátis para receber clientes e divulgar serviços na J Smart Services.',
+        message: 'A plataforma J Smart Services está em acesso gratuito — receba clientes e divulgue os seus serviços sem subscrição obrigatória.',
         type: 'comunicado_jsmart',
         read: false,
         createdAt: new Date().toISOString()
@@ -940,7 +946,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isSubExpiredModalOpen, setIsSubExpiredModalOpen] = useState(false);
   const [subExpiredCustomMessage, setSubExpiredCustomMessage] = useState('');
 
+  useEffect(() => {
+    if (!subscriptionsEnabled && isSubExpiredModalOpen) {
+      setIsSubExpiredModalOpen(false);
+    }
+  }, [subscriptionsEnabled, isSubExpiredModalOpen]);
+
   const triggerBlockedActionPrompt = (customMsg?: string) => {
+    if (!subscriptionsEnabled) return;
     setSubExpiredCustomMessage(customMsg || 'O seu período gratuito terminou. Para continuar a aceitar pedidos e utilizar todas as funcionalidades profissionais, escolha um plano e efetue o pagamento.');
     setIsSubExpiredModalOpen(true);
   };
@@ -955,7 +968,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, error: msg };
     }
 
-    const validation = validateProAction(currentUser);
+    const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
     if (!validation.allowed) {
       if (validation.reason === 'blocked') {
         return { success: false, error: 'Conta bloqueada. O acesso à J Smart Services foi bloqueado pelo Administrador.' };
@@ -1115,7 +1128,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (currentUser.role === 'profissional' && !isAdmin) {
-      const validation = validateProAction(currentUser);
+      const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
       if (!validation.allowed) {
         if (validation.reason === 'blocked') {
           return { success: false, message: 'Conta bloqueada. O acesso à J Smart Services foi bloqueado pelo Administrador.' };
@@ -1233,12 +1246,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let count = 0;
     for (let i = 0; i < notifications.length; i += 1) {
       const n = notifications[i];
-      if (!n.read && isNotificationForUser(n, currentUser)) {
+      if (!n.read && isNotificationForUser(n, currentUser, { subscriptionsEnabled })) {
         count += 1;
       }
     }
     return count;
-  }, [notifications, currentUser]);
+  }, [notifications, currentUser, subscriptionsEnabled]);
 
   useEffect(() => {
     scheduleStorageSet(`${LOCAL_STORAGE_KEY}_user`, () => JSON.stringify(stripSensitiveFields(currentUser)), 200);
@@ -1747,6 +1760,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Automatic private notification when a professional's Christmas Campaign, 14-day free period, or subscription approaches/reaches expiration
   useEffect(() => {
+    // Subscrições temporariamente suspensas: não emitir alertas nem avisos de expiração/pagamento
+    if (!subscriptionsEnabled) return;
     if (!isLoggedIn || !currentUser?.id || currentUser.id === 'guest-client') return;
     if (currentUser.role === 'admin' || currentUser.blocked || currentUser.isDeleted) return;
     const isProCapable =
@@ -1755,7 +1770,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       currentUser.accountType === 'duplo';
     if (!isProCapable) return;
 
-    const planStatus = getProPlanStatus(currentUser);
+    const planStatus = getProPlanStatus(currentUser, subscriptionsEnabled);
     if (planStatus.isPromotionalPhase || planStatus.isBlocked) return;
 
     const uid = currentUser.id;
@@ -1835,7 +1850,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentUser?.planExpiresAt,
     currentUser?.subscriptionPlan,
     currentUser?.blocked,
-    currentUser?.isDeleted
+    currentUser?.isDeleted,
+    subscriptionsEnabled
   ]);
 
   // Scoped Firestore listeners (attached ONCE per resolved authenticated session — no double-mount storm)
@@ -2066,7 +2082,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubscribes.push(onSnapshot(doc(db, 'platform_settings', 'global_config'), (docSnap) => {
         if (docSnap.exists()) {
           const fsSettings = sanitizePlatformSettings(docSnap.data() as PlatformSettings);
-          setPlatformSettings(prev => sanitizePlatformSettings({ ...prev, ...fsSettings }));
+          setPlatformSettings(prev => sanitizePlatformSettings({
+            ...prev,
+            ...fsSettings,
+            subscriptionsEnabled: fsSettings.subscriptionsEnabled === true
+          }));
         }
       }, (err) => logFirestoreWarning(err, OperationType.GET, 'platform_settings/global_config')));
 
@@ -2537,7 +2557,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (settingsSnap.exists()) {
               const fsSettings = sanitizePlatformSettings(settingsSnap.data() as PlatformSettings);
               setPlatformSettings(prev => {
-                const merged = sanitizePlatformSettings({ ...prev, ...fsSettings });
+                const merged = sanitizePlatformSettings({
+                  ...prev,
+                  ...fsSettings,
+                  subscriptionsEnabled: fsSettings.subscriptionsEnabled === true
+                });
                 safeStorageSet(`${LOCAL_STORAGE_KEY}_settings`, JSON.stringify(merged));
                 return merged;
               });
@@ -2793,7 +2817,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const matched = professionals.filter(p => {
       const catMatch = p.categories && p.categories.includes(catId);
       const provMatch = province === 'Todas' || p.province === province || p.province === 'Luanda';
-      const planStatus = getProPlanStatus(p);
+      const planStatus = getProPlanStatus(p, subscriptionsEnabled);
       return catMatch && provMatch && p.verified && !p.blocked && p.status !== 'ocupado' && planStatus.isActive;
     });
 
@@ -3009,7 +3033,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Check if account is blocked or pro subscription plan is expired when activeRole is 'profissional'
     if (activeRole === 'profissional') {
-      const validation = validateProAction(currentUser);
+      const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
       if (!validation.allowed) {
         return { 
           allowed: false, 
@@ -3044,9 +3068,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: actionCheck.reason };
     }
 
-    // 2. Validação de plano profissional ativo
+    // 2. Validação de plano profissional ativo (quando subscrições estão ativas; bloqueio administrativo permanece sempre ativo)
     if (currentUser.role === 'profissional') {
-      const validation = validateProAction(currentUser);
+      const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
       if (!validation.allowed) {
         if (validation.reason === 'blocked') {
           return { success: false, message: 'Conta bloqueada. O acesso à J Smart Services foi bloqueado pelo Administrador. Entre em contacto com o suporte.' };
@@ -3337,7 +3361,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Block status update if current user is acting as professional and their subscription plan is expired or account blocked
     if (currentUser.role === 'profissional' && (status === 'em_progresso' || status === 'concluido')) {
-      const validation = validateProAction(currentUser);
+      const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
       if (!validation.allowed) {
         if (validation.reason === 'blocked') {
           console.warn('[CONTA BLOQUEADA]: Acesso bloqueado pelo Administrador.');
@@ -7109,6 +7133,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const subscribeToPlan = (planType: ProSubscriptionPlan, bypassBalance = true): { success: boolean; message: string } => {
+    if (!subscriptionsEnabled && currentUser.role !== 'admin') {
+      return {
+        success: false,
+        message: 'As subscrições estão temporariamente suspensas. A plataforma J Smart Services é totalmente gratuita nesta fase — não é necessário efetuar qualquer pagamento.'
+      };
+    }
+
     if (currentUser.role !== 'admin') {
       return {
         success: false,
@@ -7341,6 +7372,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     proofNote?: string;
     planId?: ProSubscriptionPlan;
   }): { success: boolean; message: string } => {
+    if (!subscriptionsEnabled && currentUser.role !== 'admin' && (params.type === 'payment' || Boolean(params.planId))) {
+      return {
+        success: false,
+        message: 'As subscrições estão temporariamente suspensas. Pode utilizar todas as funcionalidades da plataforma gratuitamente sem efetuar qualquer pagamento.'
+      };
+    }
+
     const safeProofUrl = sanitizeMediaUrl(params.proofUrl, { allowPdfData: true });
     if (!safeProofUrl) {
       return {
@@ -7961,7 +7999,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       setActiveTab('pro_dashboard');
 
-      const campaignMsg = entitlement.christmasCampaignEligible && isWithinChristmasCampaign(nowMs)
+      const campaignMsg = !subscriptionsEnabled
+        ? 'Perfil Profissional (Conta Dupla) ativado com sucesso! Todas as funcionalidades profissionais estão disponíveis gratuitamente.'
+        : entitlement.christmasCampaignEligible && isWithinChristmasCampaign(nowMs)
         ? '🎄 Perfil Profissional (Conta Dupla) ativado com a Campanha Especial de Natal: utilização gratuita até 31/01/2027 + 14 dias grátis a partir de 01/02/2027!'
         : entitlement.wasPreservedWithoutReset
         ? 'Perfil Profissional (Conta Dupla) reativado preservando o seu histórico original (sem reinício de período gratuito).'
@@ -8528,6 +8568,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reports,
       auditLogs,
       platformSettings,
+      subscriptionsEnabled,
       workFeedPosts,
       addWorkFeedPost,
       updateWorkFeedPost,

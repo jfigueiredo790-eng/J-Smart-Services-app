@@ -171,8 +171,8 @@ describe('J Smart Services Security Rules & General Update Verification', () => 
     expect(otp).toMatch(/^\d{6}$/);
   });
 
-  it('14. Enforces Christmas Campaign (Nov 2026–Jan 2027), 14-day post-campaign trial, 3 exact plans, and blocks expired actions', () => {
-    expect(GLOBAL_SUBSCRIPTIONS_ACTIVE).toBe(true);
+  it('14. Suspends subscriptions globally by default while preserving Christmas Campaign, 14-day trial, and 3 exact plans for future reactivation', () => {
+    expect(GLOBAL_SUBSCRIPTIONS_ACTIVE).toBe(false);
     expect(NEW_TRIAL_DAYS).toBe(14);
     expect(ORDERED_PAID_PLANS).toHaveLength(3);
     expect(PLAN_PRICES.plan_14d.priceKz).toBe(1500);
@@ -241,15 +241,20 @@ describe('J Smart Services Security Rules & General Update Verification', () => 
     expect(dupTrial.isActive).toBe(false);
     expect(dupTrial.isExpired).toBe(true);
 
-    // Expired pro action validation after Feb 15 2027 returns blocked/expired without losing data
+    // Suspended mode (default): expired pro is NOT blocked and keeps full access
     const afterCohortNow = new Date('2027-02-20T12:00:00.000Z').getTime();
-    const expiredAction = validateProAction({
+    const expiredProSample = {
       id: 'pro-exp',
-      role: 'profissional',
-      subscriptionPlan: 'free_trial',
+      role: 'profissional' as const,
+      subscriptionPlan: 'free_trial' as const,
       trialStartDate: '2026-10-01T00:00:00.000Z',
       createdAt: '2026-10-01T00:00:00.000Z'
-    }, afterCohortNow);
+    };
+    const suspendedAction = validateProAction(expiredProSample, afterCohortNow);
+    expect(suspendedAction.allowed).toBe(true);
+
+    // Reactivated mode (enforceSubscriptions = true): expired pro action validation returns expired without losing data
+    const expiredAction = validateProAction(expiredProSample, afterCohortNow, true);
     expect(expiredAction.allowed).toBe(false);
     expect(expiredAction.reason).toBe('expired');
   });

@@ -100,7 +100,8 @@ export const AdminDashboard: React.FC = () => {
     syncStatus,
     lastSyncTimestamp,
     accountRecoveryRequests,
-    refreshAccountRecoveryRequestsAsync
+    refreshAccountRecoveryRequestsAsync,
+    subscriptionsEnabled
   } = useApp();
 
   useEffect(() => {
@@ -123,6 +124,36 @@ export const AdminDashboard: React.FC = () => {
   const [confirmAdminPass, setConfirmAdminPass] = useState('');
   const [showNewAdminPass, setShowNewAdminPass] = useState(false);
   const [isSavingAdminPass, setIsSavingAdminPass] = useState(false);
+  const [confirmReactivateSubscriptions, setConfirmReactivateSubscriptions] = useState(false);
+  const [isUpdatingSubscriptionsMode, setIsUpdatingSubscriptionsMode] = useState(false);
+
+  const handleToggleGlobalSubscriptions = async (enableSubscriptions: boolean) => {
+    if (enableSubscriptions && !confirmReactivateSubscriptions) {
+      showToast('error', 'Confirme expressamente a caixa de autorização antes de reativar as cobranças de subscrição.');
+      return;
+    }
+    setIsUpdatingSubscriptionsMode(true);
+    try {
+      const res = await updatePlatformSettings({
+        subscriptionsEnabled: enableSubscriptions,
+        subscriptionsUpdatedAt: new Date().toISOString(),
+        subscriptionsUpdatedBy: currentUser.id
+      });
+      if (res.success) {
+        setConfirmReactivateSubscriptions(false);
+        showToast(
+          'success',
+          enableSubscriptions
+            ? 'Subscrições globais REATIVADAS com autorização administrativa. Planos e regras de validade novamente em vigor.'
+            : 'Subscrições globais SUSPENSAS com sucesso. A plataforma encontra-se agora em Modo Gratuito Global.'
+        );
+      } else {
+        showToast('error', res.message || 'Falha ao atualizar o estado global das subscrições.');
+      }
+    } finally {
+      setIsUpdatingSubscriptionsMode(false);
+    }
+  };
 
   const handleAdminSync = async () => {
     if (isSyncing) return;
@@ -1559,7 +1590,7 @@ export const AdminDashboard: React.FC = () => {
         const campaignActiveNow = isWithinChristmasCampaign();
         const prosWithStatus = canonicalPros.map(pro => ({
           pro,
-          status: getProPlanStatus(pro)
+          status: getProPlanStatus(pro, subscriptionsEnabled)
         }));
 
         const christmasCampaignProsCount = prosWithStatus.filter(p => p.status.entitlementState === 'christmas_campaign').length;
@@ -1622,22 +1653,34 @@ export const AdminDashboard: React.FC = () => {
 
         return (
           <div className="space-y-6">
-            {/* Banner Informativo: Campanha Especial de Natal & Regra de 14 Dias */}
+            {/* Banner Informativo: Estado Global das Subscrições */}
             <div className="bg-gradient-to-r from-emerald-950 via-teal-950 to-slate-900 text-white rounded-3xl p-5 border border-emerald-500/40 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div className="space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="bg-amber-400 text-slate-950 text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase tracking-wider">
-                    {campaignActiveNow ? 'Campanha de Natal Ativa' : 'Fase Pós-Campanha (14 Dias)'}
-                  </span>
+                  {!subscriptionsEnabled ? (
+                    <span className="bg-emerald-400 text-slate-950 text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase tracking-wider">
+                      Subscrições Temporariamente Suspensas — Modo Gratuito Ativo
+                    </span>
+                  ) : (
+                    <span className="bg-amber-400 text-slate-950 text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase tracking-wider">
+                      {campaignActiveNow ? 'Campanha de Natal Ativa' : 'Fase Pós-Campanha (14 Dias)'}
+                    </span>
+                  )}
                   <span className="text-[11px] font-bold text-emerald-300">
-                    Monetização exclusiva por subscrições • 0% comissão
+                    {!subscriptionsEnabled
+                      ? 'Planos, preços e histórico 100% preservados • Sem cobranças ativas'
+                      : 'Monetização exclusiva por subscrições • 0% comissão'}
                   </span>
                 </div>
                 <h3 className="text-sm sm:text-base font-black text-white">
-                  Campanha Especial de Natal (Nov 2026 – Jan 2027) &amp; Regra Automática de {POST_CAMPAIGN_TRIAL_DAYS} Dias
+                  {!subscriptionsEnabled
+                    ? 'Modo de Crescimento Gratuito Ativo (Subscrições Desativadas Globalmente)'
+                    : `Campanha Especial de Natal (Nov 2026 – Jan 2027) & Regra Automática de ${POST_CAMPAIGN_TRIAL_DAYS} Dias`}
                 </h3>
                 <p className="text-xs text-emerald-100/85 leading-relaxed max-w-3xl">
-                  Profissionais e contas duplas têm acesso 100% gratuito até <strong>{formatDt(CHRISTMAS_CAMPAIGN_END_ISO)}</strong>. A partir de <strong>{formatDt(POST_CAMPAIGN_START_ISO)}</strong>, os beneficiários da campanha recebem automaticamente +{POST_CAMPAIGN_TRIAL_DAYS} dias gratuitos (01/02 a 14/02/2027) e novos profissionais recebem {POST_CAMPAIGN_TRIAL_DAYS} dias corridos desde a ativação, sem reinício.
+                  {!subscriptionsEnabled
+                    ? 'Todos os profissionais e contas duplas utilizam a plataforma sem bloqueios nem exigência de pagamento. Todos os planos (1.500 Kz, 3.000 Kz, 8.000 Kz), receitas históricas e comprovativos permanecem intactos. A reativação só pode ser feita manualmente pelo Administrador em Configurações.'
+                    : `Profissionais e contas duplas têm acesso 100% gratuito até ${formatDt(CHRISTMAS_CAMPAIGN_END_ISO)}. A partir de ${formatDt(POST_CAMPAIGN_START_ISO)}, os beneficiários da campanha recebem automaticamente +${POST_CAMPAIGN_TRIAL_DAYS} dias gratuitos (01/02 a 14/02/2027) e novos profissionais recebem ${POST_CAMPAIGN_TRIAL_DAYS} dias corridos desde a ativação, sem reinício.`}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2 shrink-0 text-xs">
@@ -1886,6 +1929,16 @@ export const AdminDashboard: React.FC = () => {
 
                         <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto justify-between xl:justify-end">
                           <div className="text-left xl:text-right">
+                            {status.entitlementState === 'free_platform_suspended' && (
+                              <>
+                                <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold px-2.5 py-1 rounded-md inline-block">
+                                  ✓ Acesso Gratuito (Subscrições Suspensas)
+                                </span>
+                                <span className="block text-[10px] text-slate-500 mt-1">
+                                  Acesso profissional completo sem cobrança
+                                </span>
+                              </>
+                            )}
                             {status.entitlementState === 'christmas_campaign' && (
                               <>
                                 <span className="bg-red-100 text-red-900 border border-red-300 text-[10px] font-extrabold px-2.5 py-1 rounded-md inline-block">
@@ -1924,8 +1977,10 @@ export const AdminDashboard: React.FC = () => {
 
                           <button
                             onClick={() => {
-                              const recheck = getProPlanStatus(pro);
-                              const summary = recheck.isActive
+                              const recheck = getProPlanStatus(pro, subscriptionsEnabled);
+                              const summary = recheck.isSubscriptionsSuspended
+                                ? 'Subscrições suspensas globalmente — acesso profissional totalmente gratuito e ativo.'
+                                : recheck.isActive
                                 ? `Válido (${recheck.planLabel}) até ${formatDt(recheck.expiresAtIso)} (${recheck.daysRemaining} dias restantes).`
                                 : `Expirado em ${formatDt(recheck.expiresAtIso)} (${recheck.planLabel}).`;
                               setVerifiedValidityMap(prev => ({ ...prev, [pro.id]: summary }));
@@ -2095,7 +2150,7 @@ export const AdminDashboard: React.FC = () => {
 
           <div className="space-y-3">
             {filteredPros.map(pro => {
-              const pStatus = getProPlanStatus(pro);
+              const pStatus = getProPlanStatus(pro, subscriptionsEnabled);
               return (
                 <div key={pro.id} className="bg-slate-50 border border-slate-200 p-4 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
                   <div className="flex items-center gap-3">
@@ -2115,23 +2170,23 @@ export const AdminDashboard: React.FC = () => {
                           Aprovado Automático
                         </span>
 
-                        {pStatus.isTrial && pStatus.isActive && (
+                        {pStatus.isSubscriptionsSuspended ? (
+                          <span className="bg-emerald-100 text-emerald-900 border border-emerald-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                            ✓ Acesso Gratuito Ativo
+                          </span>
+                        ) : pStatus.isTrial && pStatus.isActive ? (
                           <span className="bg-teal-100 text-teal-800 border border-teal-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
                             🕒 Grátis: Faltam {pStatus.daysRemaining}d
                           </span>
-                        )}
-
-                        {pStatus.isTrial && pStatus.isExpired && (
+                        ) : pStatus.isTrial && pStatus.isExpired ? (
                           <span className="bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
                             ⚠️ Período Gratuito Expirado
                           </span>
-                        )}
-
-                        {!pStatus.isTrial && pStatus.isActive && (
+                        ) : !pStatus.isTrial && pStatus.isActive ? (
                           <span className="bg-purple-100 text-purple-900 border border-purple-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
                             ★ {pStatus.message}
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <p className="text-slate-500 mt-0.5">{pro.province} • {pro.email} • {pro.phone}</p>
                       <p className="text-[10px] text-slate-400 mt-0.5">Nº BI: {pro.documentNumber || '004821943LA041'}</p>
@@ -2375,6 +2430,81 @@ export const AdminDashboard: React.FC = () => {
             </div>
           )}
 
+          {/* Controlo Administrativo Global das Subscrições */}
+          <div className={`p-5 rounded-2xl border-2 space-y-4 ${
+            subscriptionsEnabled
+              ? 'bg-amber-50/70 border-amber-300'
+              : 'bg-emerald-50/80 border-emerald-300'
+          }`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase tracking-wider ${
+                    subscriptionsEnabled
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-emerald-600 text-white'
+                  }`}>
+                    {subscriptionsEnabled ? 'Subscrições Ativas' : 'Subscrições Suspensas (Modo Gratuito)'}
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-500">
+                    Configuração Global: platform_settings/global_config
+                  </span>
+                </div>
+                <h4 className="font-black text-slate-900 text-sm mt-1">
+                  Controlo Administrativo do Sistema de Subscrições
+                </h4>
+                <p className="text-xs text-slate-700 mt-0.5 leading-relaxed">
+                  {subscriptionsEnabled
+                    ? 'A cobrança de subscrições está atualmente ATIVA. Pode suspender globalmente a qualquer momento sem perder planos, preços nem histórico.'
+                    : 'A cobrança de subscrições está em SUSPENSÃO TEMPORÁRIA. Todos os profissionais e contas duplas utilizam a plataforma 100% gratuitamente, sem bloqueios nem avisos de pagamento. Todos os planos (1.500 Kz, 3.000 Kz, 8.000 Kz) e comprovativos anteriores estão preservados.'}
+                </p>
+                {platformSettings.subscriptionsUpdatedAt && (
+                  <p className="text-[10px] text-slate-500 font-semibold mt-1">
+                    Última atualização: {new Date(platformSettings.subscriptionsUpdatedAt).toLocaleString('pt-AO')}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {!subscriptionsEnabled ? (
+              <div className="bg-white p-3.5 rounded-xl border border-emerald-200 space-y-3">
+                <label className="flex items-start gap-2.5 cursor-pointer text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={confirmReactivateSubscriptions}
+                    onChange={(e) => setConfirmReactivateSubscriptions(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-amber-600 rounded"
+                  />
+                  <span className="font-semibold leading-snug">
+                    Autorizo expressamente a reativação futura das cobranças de subscrição na J Smart Services Angola (os bloqueios por plano expirado e os avisos voltarão a ser aplicados).
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  disabled={!confirmReactivateSubscriptions || isUpdatingSubscriptionsMode}
+                  onClick={() => handleToggleGlobalSubscriptions(true)}
+                  className="bg-amber-600 hover:bg-amber-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-extrabold text-xs px-4 py-2.5 rounded-xl transition-all"
+                >
+                  {isUpdatingSubscriptionsMode ? 'A atualizar...' : 'Reativar Subscrições Globalmente'}
+                </button>
+              </div>
+            ) : (
+              <div className="bg-white p-3.5 rounded-xl border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-slate-700 font-semibold">
+                  Pretende suspender novamente as subscrições e colocar a plataforma em Modo Gratuito?
+                </p>
+                <button
+                  type="button"
+                  disabled={isUpdatingSubscriptionsMode}
+                  onClick={() => handleToggleGlobalSubscriptions(false)}
+                  className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-extrabold text-xs px-4 py-2.5 rounded-xl transition-all shrink-0"
+                >
+                  {isUpdatingSubscriptionsMode ? 'A atualizar...' : 'Suspender Subscrições (Modo Gratuito)'}
+                </button>
+              </div>
+            )}
+          </div>
+
           <form onSubmit={handleSaveCommission} className="space-y-6">
             {/* Section 1: Business & Payment Model */}
             <div className="bg-emerald-50/60 p-4 rounded-2xl border border-emerald-200 space-y-3">
@@ -2392,11 +2522,10 @@ export const AdminDashboard: React.FC = () => {
                 </p>
 
                 <p className="font-extrabold text-emerald-800 flex items-center gap-1.5 pt-2 border-t border-slate-100">
-                  <span>📅 Cobrança ao Profissional (Planos de Subscrição):</span>
+                  <span>📅 Planos de Subscrição Preservados ({subscriptionsEnabled ? 'Ativos' : 'Temporariamente Suspensos'}):</span>
                 </p>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  • <strong>Campanha Especial de Natal:</strong> Novembro 2026, Dezembro 2026 e Janeiro 2027 100% gratuitos para todos os profissionais e contas duplas.<br/>
-                  • <strong>Regra a partir de 01/02/2027:</strong> 14 dias gratuitos corridos (01/02 a 14/02/2027 para beneficiários da campanha; 14 dias desde a ativação para novos profissionais, 1 vez por utilizador).<br/>
+                  • <strong>Estado atual:</strong> {subscriptionsEnabled ? 'Cobrança ativa mediante plano válido.' : 'Suspenso temporariamente — utilização 100% gratuita para todos os profissionais e contas duplas.'}<br/>
                   • 📅 <strong>Plano Semanal:</strong> 1.500 Kz (2 semanas / 14 dias)<br/>
                   • 📅 <strong>Plano Mensal:</strong> 3.000 Kz (1 mês / 30 dias)<br/>
                   • 📅 <strong>Plano Trimestral:</strong> 8.000 Kz (3 meses / 90 dias)

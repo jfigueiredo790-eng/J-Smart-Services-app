@@ -243,7 +243,7 @@ describe('Campanha Especial de Natal (Nov 2026â€“Jan 2027) & Regra de 14 Dias â€
     };
 
     const status = getProPlanStatus(expiredPro, true, FEB_20_2027);
-    const proAction = validateProAction(expiredPro, FEB_20_2027);
+    const proAction = validateProAction(expiredPro, FEB_20_2027, true);
 
     expect(status.entitlementState).toBe('trial_expired');
     expect(status.isActive).toBe(false);
@@ -274,7 +274,7 @@ describe('Campanha Especial de Natal (Nov 2026â€“Jan 2027) & Regra de 14 Dias â€
     };
 
     const status = getProPlanStatus(reactivatedPro, true, FEB_20_2027);
-    const proAction = validateProAction(reactivatedPro, FEB_20_2027);
+    const proAction = validateProAction(reactivatedPro, FEB_20_2027, true);
 
     expect(status.entitlementState).toBe('paid_active');
     expect(status.hasPaidSubscription).toBe(true);
@@ -300,7 +300,7 @@ describe('Campanha Especial de Natal (Nov 2026â€“Jan 2027) & Regra de 14 Dias â€
       blocked: false
     };
 
-    const proAction = validateProAction(expiredDualUser, FEB_20_2027);
+    const proAction = validateProAction(expiredDualUser, FEB_20_2027, true);
     const clientAction = validateClientAction(expiredDualUser);
 
     expect(proAction.allowed).toBe(false);

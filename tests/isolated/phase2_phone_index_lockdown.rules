@@ -128,6 +128,13 @@ service cloud.firestore {
         data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
+    function isSubscriptionsEnabled() {
+      let cfgPath = /databases/$(database)/documents/platform_settings/global_config;
+      return exists(cfgPath) &&
+        'subscriptionsEnabled' in get(cfgPath).data &&
+        get(cfgPath).data.subscriptionsEnabled == true;
+    }
+
     function isChristmasCampaignWindow() {
       return request.time >= timestamp.date(2026, 11, 1) && request.time < timestamp.date(2027, 2, 1);
     }
@@ -147,6 +154,8 @@ service cloud.firestore {
       return !('blocked' in uData && uData.blocked == true) &&
         !('isDeleted' in uData && uData.isDeleted == true) &&
         (
+          // 0. Suspensão temporária global das subscrições (Modo Gratuito):
+          !isSubscriptionsEnabled() ||
           // 1. Subscrição paga ativa (Timestamp autoritativo ou registo pago legado ativo)
           ('planExpiresTimestamp' in uData &&
             uData.planExpiresTimestamp is timestamp &&

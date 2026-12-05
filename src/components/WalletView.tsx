@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 
 export const WalletView: React.FC = () => {
-  const { currentUser, userRole, walletTransactions, submitPaymentWithProof, requestWithdrawal, platformSettings, setActiveTab } = useApp();
+  const { currentUser, userRole, walletTransactions, submitPaymentWithProof, requestWithdrawal, platformSettings, setActiveTab, subscriptionsEnabled } = useApp();
 
   const [isDepositOpen, setIsDepositOpen] = useState(false);
   const [isWithdrawOpen, setIsWithdrawOpen] = useState(false);
@@ -267,36 +267,56 @@ export const WalletView: React.FC = () => {
             </p>
             <p className="text-[11px] text-slate-300 mt-1 flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Histórico de Subscrições e Pagamentos de Planos</span>
+              <span>
+                {subscriptionsEnabled
+                  ? 'Histórico de Subscrições e Pagamentos de Planos'
+                  : 'Histórico Preservado • Plataforma em Acesso Gratuito'}
+              </span>
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-            <button
-              onClick={() => setActiveTab('pro_dashboard')}
-              className="flex-1 sm:flex-initial bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold px-4 py-2.5 rounded-xl text-xs transition-all shadow-md shadow-emerald-500/20 flex items-center justify-center gap-1.5"
-            >
-              <PlusCircle className="w-4 h-4" />
-              <span>Ver / Escolher Planos</span>
-            </button>
-          </div>
+          {subscriptionsEnabled && (
+            <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+              <button
+                onClick={() => setActiveTab('pro_dashboard')}
+                className="flex-1 sm:flex-initial bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold px-4 py-2.5 rounded-xl text-xs transition-all shadow-md shadow-emerald-500/20 flex items-center justify-center gap-1.5"
+              >
+                <PlusCircle className="w-4 h-4" />
+                <span>Ver / Escolher Planos</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Explicador das Funcionalidades da Carteira do Profissional */}
-      <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-2xl flex items-start gap-3">
-        <div className="p-2 bg-emerald-600 text-white rounded-xl mt-0.5 shrink-0">
-          <Banknote className="w-5 h-5" />
+      {subscriptionsEnabled ? (
+        <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-2xl flex items-start gap-3">
+          <div className="p-2 bg-emerald-600 text-white rounded-xl mt-0.5 shrink-0">
+            <Banknote className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="font-extrabold text-slate-900 text-xs">Para que serve a Carteira do Profissional?</h4>
+            <ul className="text-xs text-slate-700 mt-1 space-y-1 list-disc list-inside">
+              <li><strong>Ver os planos disponíveis:</strong> Plano Semanal (2 semanas — 1.500 Kz), Plano Mensal (1 mês — 3.000 Kz) e Plano Trimestral (3 meses — 8.000 Kz).</li>
+              <li><strong>Histórico de pagamentos:</strong> Consulte apenas os seus próprios recibos, comprovativos privados e estados de validação.</li>
+              <li><strong>Aviso de Política:</strong> Os valores pagos para a ativação dos pacotes/planos não são sujeitos a devolução ou reembolso.</li>
+            </ul>
+          </div>
         </div>
-        <div>
-          <h4 className="font-extrabold text-slate-900 text-xs">Para que serve a Carteira do Profissional?</h4>
-          <ul className="text-xs text-slate-700 mt-1 space-y-1 list-disc list-inside">
-            <li><strong>Ver os planos disponíveis:</strong> Plano Semanal (2 semanas — 1.500 Kz), Plano Mensal (1 mês — 3.000 Kz) e Plano Trimestral (3 meses — 8.000 Kz).</li>
-            <li><strong>Histórico de pagamentos:</strong> Consulte apenas os seus próprios recibos, comprovativos privados e estados de validação.</li>
-            <li><strong>Aviso de Política:</strong> Os valores pagos para a ativação dos pacotes/planos não são sujeitos a devolução ou reembolso.</li>
-          </ul>
+      ) : (
+        <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-2xl flex items-start gap-3">
+          <div className="p-2 bg-emerald-600 text-white rounded-xl mt-0.5 shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="font-extrabold text-slate-900 text-xs">Subscrições Temporariamente Suspensas — Utilização Gratuita</h4>
+            <p className="text-xs text-slate-700 mt-1 leading-relaxed">
+              Nesta fase, não é necessário pagar qualquer subscrição para utilizar todas as funcionalidades profissionais da J Smart Services. Todos os seus pagamentos e comprovativos anteriores continuam preservados abaixo para consulta.
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Histórico de Transações de Planos */}
       <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm">
@@ -311,8 +331,12 @@ export const WalletView: React.FC = () => {
         {myTransactions.length === 0 ? (
           <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200">
             <Wallet className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-            <p className="text-xs font-bold text-slate-600">Ainda não existem pagamentos ou transações de planos para esta conta</p>
-            <p className="text-[11px] text-slate-400 mt-1">Os seus pagamentos, comprovativos e ativações de pacotes ficarão listados aqui assim que efetuar uma subscrição.</p>
+            <p className="text-xs font-bold text-slate-600">Ainda não existem pagamentos ou transações registadas para esta conta</p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              {subscriptionsEnabled
+                ? 'Os seus pagamentos, comprovativos e ativações de pacotes ficarão listados aqui assim que efetuar uma subscrição.'
+                : 'A plataforma encontra-se em acesso gratuito — não é necessário efetuar pagamentos nesta fase.'}
+            </p>
           </div>
         ) : (
           <div className="space-y-3">

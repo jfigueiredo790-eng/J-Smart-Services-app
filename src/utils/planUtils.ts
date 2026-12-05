@@ -1,31 +1,33 @@
-import { ProfessionalProfile, User, ProSubscriptionPlan } from '../types';
+import { ProfessionalProfile, User, ProSubscriptionPlan, PlatformSettings } from '../types';
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════════
- * 🎄 CAMPANHA ESPECIAL DE NATAL & CONTROLO GLOBAL DE SUBSCRIÇÕES — J SMART SERVICES
+ * 🆓 SUSPENSÃO TEMPORÁRIA DE SUBSCRIÇÕES & MOTOR PRESERVADO — J SMART SERVICES
  * ═══════════════════════════════════════════════════════════════════════════════
  *
- * 1) Campanha Especial de Natal (Novembro 2026, Dezembro 2026 e Janeiro 2027):
- *    - De 01/11/2026 até 31/01/2027 (23:59:59 UTC), todos os profissionais
- *      (atuais, novos, contas duplas e clientes que ativarem o perfil profissional)
- *      têm utilização gratuita completa das funcionalidades profissionais.
- *
- * 2) Nova Regra a partir de 01/02/2027 (14 Dias Gratuitos Corridos):
- *    - Profissionais que beneficiaram da Campanha de Natal recebem +14 dias gratuitos
- *      a contar de 01/02/2027 (até 15/02/2027 00:00:00 UTC).
- *    - Novos profissionais ou clientes que ativarem o perfil profissional a partir de
- *      01/02/2027 recebem exatamente 14 dias gratuitos corridos a contar da data de
- *      ativação do perfil profissional, vinculados ao seu UID canónico.
- *    - Bloqueio anti-reinício: criar outra conta, alternar entre cliente e profissional
- *      ou desativar/reativar o perfil NUNCA reinicia o período gratuito.
- *
- * 3) Expiração & Preservação Total de Dados:
- *    - Quando o período gratuito ou a subscrição termina sem plano ativo, apenas as
- *      funcionalidades profissionais ficam suspensas.
- *    - Nenhum dado é apagado (conta, fotos, publicações, conversas, avaliações, histórico).
- *    - Contas duplas continuam a utilizar normalmente todas as funcionalidades de Cliente.
+ * - Por decisão estratégica de crescimento, a cobrança de subscrições encontra-se
+ *   TEMPORARIAMENTE SUSPENSA (`GLOBAL_SUBSCRIPTIONS_ACTIVE = false` e
+ *   `platform_settings/global_config.subscriptionsEnabled !== true`).
+ * - Todos os profissionais e contas duplas utilizam a plataforma gratuitamente,
+ *   sem bloqueios por expiração ou exigência de pagamento.
+ * - Planos oficiais, preços (1.500 / 3.000 / 8.000 Kz), Campanha de Natal, regra
+ *   de 14 dias e histórico de pagamentos são 100% preservados e podem ser reativados
+ *   a qualquer momento mediante autorização explícita do Administrador no Painel Admin.
  */
-export const GLOBAL_SUBSCRIPTIONS_ACTIVE: boolean = true;
+export const GLOBAL_SUBSCRIPTIONS_ACTIVE: boolean = false;
+
+/**
+ * Avalia de forma segura (opt-in estrito) se o sistema de subscrições está ativo.
+ * Enquanto `subscriptionsEnabled !== true`, a plataforma opera em modo gratuito global.
+ */
+export function areSubscriptionsEnabled(
+  settings?: Partial<PlatformSettings> | null
+): boolean {
+  if (settings && typeof settings.subscriptionsEnabled === 'boolean') {
+    return settings.subscriptionsEnabled === true;
+  }
+  return GLOBAL_SUBSCRIPTIONS_ACTIVE;
+}
 
 export const CHRISTMAS_CAMPAIGN_START_ISO = '2026-11-01T00:00:00.000Z';
 export const CHRISTMAS_CAMPAIGN_END_ISO = '2027-01-31T23:59:59.999Z';
@@ -350,6 +352,7 @@ export function buildProfessionalEntitlementFields(params: {
 export type ProEntitlementState =
   | 'admin'
   | 'blocked'
+  | 'free_platform_suspended'
   | 'paid_active'
   | 'christmas_campaign'
   | 'trial_14d_active'
@@ -361,6 +364,7 @@ export interface PlanStatusResult {
   entitlementState: ProEntitlementState;
   isTrial: boolean;
   isChristmasCampaign?: boolean;
+  isSubscriptionsSuspended?: boolean;
   wasChristmasCampaignBeneficiary?: boolean;
   hasPaidSubscription?: boolean;
   isActive: boolean;
@@ -443,21 +447,35 @@ export function getProPlanStatus(
     };
   }
 
-  // 0.2 Override promocional explícito (quando enforceSubscriptions === false)
+  // 0.2 Suspensão global temporária de subscrições (quando enforceSubscriptions === false)
+  // Preserva integralmente datas/planos anteriores, mas garante acesso 100% gratuito sem bloqueios.
   if (!enforceSubscriptions) {
+    const existingExpiresIso =
+      normalizeTimestampIso((pro as any).planExpiresTimestamp) ||
+      normalizeTimestampIso(pro.planExpiresAt);
+    const existingStartedIso = normalizeTimestampIso((pro as any).planStartedAt || (pro as any).planActivatedAt);
+    const hasPaidPlanType = Boolean(pro.subscriptionPlan && pro.subscriptionPlan !== 'free_trial');
+    const hasUnexpiredPaidRecord = Boolean(
+      existingExpiresIso && hasPaidPlanType && Date.parse(existingExpiresIso) > nowMs
+    );
+
     return {
-      entitlementState: 'christmas_campaign',
+      entitlementState: 'free_platform_suspended',
       isTrial: false,
+      isChristmasCampaign: false,
+      isSubscriptionsSuspended: true,
       isActive: true,
       isExpired: false,
       isPromotionalPhase: true,
-      hasPaidSubscription: false,
+      hasPaidSubscription: hasUnexpiredPaidRecord,
       daysRemaining: 9999,
       alertStage: 'normal',
       planType: pro.subscriptionPlan || 'free_trial',
-      planLabel: 'Acesso Promocional',
+      planLabel: 'Acesso Gratuito',
+      startedAtIso: existingStartedIso,
+      expiresAtIso: existingExpiresIso,
       canonicalUid,
-      message: '100% gratuito durante a fase promocional — J Smart Services Angola'
+      message: 'Acesso profissional gratuito ativo na J Smart Services Angola — sem subscrição obrigatória.'
     };
   }
 
@@ -831,7 +849,8 @@ export function validateClientAction(user: Partial<User | ProfessionalProfile> |
  */
 export function validateProAction(
   pro: Partial<ProfessionalProfile | User> | null | undefined,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  enforceSubscriptions: boolean = GLOBAL_SUBSCRIPTIONS_ACTIVE
 ): {
   allowed: boolean;
   reason?: 'blocked' | 'deleted' | 'expired' | 'unauthorized';
@@ -856,7 +875,7 @@ export function validateProAction(
     return {
       allowed: true,
       message: 'Administrador autorizado.',
-      planStatus: getProPlanStatus(pro, true, nowMs)
+      planStatus: getProPlanStatus(pro, enforceSubscriptions, nowMs)
     };
   }
 
@@ -876,7 +895,7 @@ export function validateProAction(
     };
   }
 
-  const planStatus = getProPlanStatus(pro, GLOBAL_SUBSCRIPTIONS_ACTIVE, nowMs);
+  const planStatus = getProPlanStatus(pro, enforceSubscriptions, nowMs);
   if (!planStatus.isActive || planStatus.isExpired) {
     return {
       allowed: false,
@@ -888,7 +907,9 @@ export function validateProAction(
 
   return {
     allowed: true,
-    message: 'Ação profissional autorizada com sucesso.',
+    message: enforceSubscriptions
+      ? 'Ação profissional autorizada com sucesso.'
+      : 'Ação profissional autorizada gratuitamente.',
     planStatus
   };
 }

@@ -753,6 +753,8 @@ export default {
           workerAuthBackend: getWorkerAuthBackendMode(env),
           strictWorkerAuthOnly: isStrictWorkerAuthOnly(env),
           defaultCommissionPercent: 0,
+          subscriptionsEnabled: false,
+          subscriptionsSuspended: true,
           freeTrialDays: 30,
           proPlanMonthlyPriceKz: 3000,
           proPlans: [

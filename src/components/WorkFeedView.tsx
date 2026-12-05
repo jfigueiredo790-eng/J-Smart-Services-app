@@ -181,7 +181,8 @@ export const WorkFeedView: React.FC = () => {
     switchRole,
     refreshWorkFeed,
     isSyncing,
-    syncStatus
+    syncStatus,
+    subscriptionsEnabled
   } = useApp();
 
   const [isRefreshingFeed, setIsRefreshingFeed] = useState(false);
@@ -236,7 +237,7 @@ export const WorkFeedView: React.FC = () => {
   const [editFeedback, setEditFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
 
-  const currentUserPlan = getProPlanStatus(currentUser);
+  const currentUserPlan = getProPlanStatus(currentUser, subscriptionsEnabled);
   const isPro = currentUser.role === 'profissional' || currentUser.role === 'admin';
 
   // Fechar menu de 3 pontos e barra de reações ao clicar fora
@@ -274,7 +275,8 @@ export const WorkFeedView: React.FC = () => {
       workFeedPosts,
       currentUser,
       professionals,
-      selectedCatFilter
+      selectedCatFilter,
+      subscriptionsEnabled
     );
 
     if (!searchTerm.trim()) return ranked;
@@ -286,7 +288,7 @@ export const WorkFeedView: React.FC = () => {
       post.professionalName.toLowerCase().includes(q) ||
       post.categoryName.toLowerCase().includes(q)
     );
-  }, [workFeedPosts, currentUser, professionals, selectedCatFilter, searchTerm]);
+  }, [workFeedPosts, currentUser, professionals, selectedCatFilter, searchTerm, subscriptionsEnabled]);
 
   const handleOpenPublishModal = () => {
     if (!isPro) {
@@ -304,7 +306,7 @@ export const WorkFeedView: React.FC = () => {
       return;
     }
 
-    const validation = validateProAction(currentUser);
+    const validation = validateProAction(currentUser, Date.now(), subscriptionsEnabled);
     if (!validation.allowed) {
       if (validation.reason === 'blocked') {
         alert('Conta bloqueada. O acesso à J Smart Services foi bloqueado pelo Administrador. Entre em contacto com o suporte para obter mais informações.');
@@ -549,7 +551,7 @@ export const WorkFeedView: React.FC = () => {
       return;
     }
 
-    const proPlan = getProPlanStatus(pro);
+    const proPlan = getProPlanStatus(pro, subscriptionsEnabled);
 
     if (!proPlan.isActive) {
       alert('O profissional encontra-se com a subscrição temporariamente inativa. Os seus dados e trabalhos anteriores estão preservados, mas não é possível iniciar novos contactos até à renovação da subscrição.');
@@ -744,7 +746,7 @@ export const WorkFeedView: React.FC = () => {
           rankedPosts.map(post => {
             const isLiked = post.likedBy?.includes(currentUser.id) || false;
             const pro = professionals.find(p => p.id === post.professionalId);
-            const proPlan = pro ? getProPlanStatus(pro) : null;
+            const proPlan = pro ? getProPlanStatus(pro, subscriptionsEnabled) : null;
             const isInactivePro = proPlan && !proPlan.isActive;
             // Segurança: Verificar se o utilizador logado é o autor ou admin
             const isOwner = currentUser.id === post.professionalId || (post.ownerId && currentUser.id === post.ownerId);

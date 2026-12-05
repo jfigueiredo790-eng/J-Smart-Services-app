@@ -69,7 +69,8 @@ export const ProfileView: React.FC = () => {
     isSyncing,
     syncStatus,
     lastSyncTimestamp,
-    activateProfessionalProfileAsync
+    activateProfessionalProfileAsync,
+    subscriptionsEnabled
   } = useApp();
 
   const [profileSyncToast, setProfileSyncToast] = useState<string | null>(null);
@@ -457,7 +458,9 @@ export const ProfileView: React.FC = () => {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <span className="bg-amber-400 text-slate-950 text-[10px] font-black px-2 py-0.5 rounded-md uppercase tracking-wider inline-block">
-                    {isWithinChristmasCampaign()
+                    {!subscriptionsEnabled
+                      ? '100% Gratuito • Sem Subscrição Obrigatória'
+                      : isWithinChristmasCampaign()
                       ? 'Campanha de Natal • Grátis até 31/01/2027'
                       : `${POST_CAMPAIGN_TRIAL_DAYS} Dias Grátis`}
                   </span>
@@ -465,7 +468,9 @@ export const ProfileView: React.FC = () => {
                     Quer oferecer os seus serviços? Ative o Perfil Profissional (Conta Dupla)
                   </h4>
                   <p className="text-[11px] text-emerald-100/90 mt-0.5 leading-relaxed">
-                    {isWithinChristmasCampaign()
+                    {!subscriptionsEnabled
+                      ? 'Ative agora o modo profissional na mesma conta e utilize todas as funcionalidades profissionais gratuitamente, mantendo todas as funções de Cliente.'
+                      : isWithinChristmasCampaign()
                       ? `Ative agora na mesma conta e usufrua gratuitamente até 31/01/2027 + ${POST_CAMPAIGN_TRIAL_DAYS} dias gratuitos em Fevereiro (01/02 a 14/02/2027), mantendo todas as funções de Cliente.`
                       : `Ative o modo profissional na mesma conta e receba ${POST_CAMPAIGN_TRIAL_DAYS} dias gratuitos corridos (1 vez por utilizador), mantendo todas as funções de Cliente.`}
                   </p>
@@ -577,10 +582,18 @@ export const ProfileView: React.FC = () => {
             </div>
             <div className="p-3 bg-slate-950 rounded-2xl border border-slate-800">
               <span className="font-extrabold text-emerald-300 block">
-                {isWithinChristmasCampaign() ? 'Campanha Natal Grátis' : `Grátis ${POST_CAMPAIGN_TRIAL_DAYS} Dias`}
+                {!subscriptionsEnabled
+                  ? 'Acesso 100% Gratuito'
+                  : isWithinChristmasCampaign()
+                  ? 'Campanha Natal Grátis'
+                  : `Grátis ${POST_CAMPAIGN_TRIAL_DAYS} Dias`}
               </span>
               <span className="text-[10px] text-slate-400">
-                {isWithinChristmasCampaign() ? 'Até 31/01/2027 + 14d em Fev.' : 'Sem comissões sobre serviços.'}
+                {!subscriptionsEnabled
+                  ? 'Sem subscrição obrigatória nem comissões.'
+                  : isWithinChristmasCampaign()
+                  ? 'Até 31/01/2027 + 14d em Fev.'
+                  : 'Sem comissões sobre serviços.'}
               </span>
             </div>
             <div className="p-3 bg-slate-950 rounded-2xl border border-slate-800">

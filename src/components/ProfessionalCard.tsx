@@ -21,9 +21,9 @@ interface ProfessionalCardProps {
 }
 
 export const ProfessionalCard: React.FC<ProfessionalCardProps> = React.memo(({ pro, onOpenDetail, onRequestService }) => {
-  const { categories, setActiveTab, setActiveChatRequestId, requests, currentUser, switchRole } = useApp();
+  const { categories, setActiveTab, setActiveChatRequestId, requests, currentUser, switchRole, subscriptionsEnabled } = useApp();
 
-  const proPlan = getProPlanStatus(pro);
+  const proPlan = getProPlanStatus(pro, subscriptionsEnabled);
 
   // Find category names
   const proCatNames = pro.categories

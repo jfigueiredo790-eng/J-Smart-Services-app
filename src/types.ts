@@ -416,6 +416,10 @@ export interface PlatformSettings {
   adminIban?: string;
   adminProvince?: string;
   adminCity?: string;
+  /** Controlo administrativo global: false (por defeito) suspende temporariamente a cobrança de subscrições; true só mediante autorização explícita do Administrador. */
+  subscriptionsEnabled?: boolean;
+  subscriptionsUpdatedAt?: string;
+  subscriptionsUpdatedBy?: string;
 }
 
 export const ANGOLA_PROVINCES = [

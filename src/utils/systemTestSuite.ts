@@ -1925,8 +1925,10 @@ export function runFullSystemTestSuite(): TestSuiteReport {
 
     const christmasStatus = getProPlanStatus(campaignPro, true, campaignNow);
     const newFebTrialStatus = getProPlanStatus(newlyRegisteredFebPro, true, febNow);
+    const suspendedExpiredStatus = getProPlanStatus(expiredTrialPro, false, afterCohortNow);
+    const suspendedExpiredValidation = validateProAction(expiredTrialPro, afterCohortNow, false);
     const expiredStatus = getProPlanStatus(expiredTrialPro, true, afterCohortNow);
-    const expiredValidation = validateProAction(expiredTrialPro, afterCohortNow);
+    const expiredValidation = validateProAction(expiredTrialPro, afterCohortNow, true);
     const dupStatus = getProPlanStatus(duplicateTrialPro, true, febNow);
     const paidStatus = getProPlanStatus(existingPaidPro, true, afterCohortNow);
 
@@ -1936,7 +1938,8 @@ export function runFullSystemTestSuite(): TestSuiteReport {
       PLAN_PRICES.plan_90d.days === 90 && PLAN_PRICES.plan_90d.priceKz === 8000;
 
     const passed =
-      GLOBAL_SUBSCRIPTIONS_ACTIVE === true &&
+      GLOBAL_SUBSCRIPTIONS_ACTIVE === false &&
+      suspendedExpiredStatus.isActive && !suspendedExpiredStatus.isExpired && suspendedExpiredValidation.allowed &&
       christmasStatus.isChristmasCampaign === true && christmasStatus.isActive &&
       newFebTrialStatus.isTrial && newFebTrialStatus.isActive && newFebTrialStatus.daysRemaining === 14 &&
       expiredStatus.isExpired && !expiredStatus.isActive && !expiredValidation.allowed &&
@@ -1946,14 +1949,15 @@ export function runFullSystemTestSuite(): TestSuiteReport {
 
     return {
       passed,
-      message: 'Campanha de Natal (Nov–Jan), regra de 14 dias pós-01/02/2027, 3 planos oficiais (1.500 / 3.000 / 8.000 Kz) e contas pagas validados.',
+      message: 'Suspensão global das subscrições (modo gratuito), planos preservados (1.500 / 3.000 / 8.000 Kz) e motor de reativação futura validados.',
       details: [
-        `1. Campanha Especial de Natal (Dez 2026): ${christmasStatus.isChristmasCampaign && christmasStatus.isActive ? '✅ Grátis até 31/01/2027' : '❌ Falhou'}`,
-        `2. Novo profissional em Fev 2027 (14 dias grátis): ${newFebTrialStatus.isActive && newFebTrialStatus.daysRemaining === 14 ? '✅ 14 dias ativos' : '❌ Falhou'}`,
-        `3. Período gratuito expirado bloqueia ações pro sem apagar conta: ${expiredStatus.isExpired && !expiredValidation.allowed ? '✅ Bloqueado com segurança' : '❌ Falhou'}`,
-        `4. Bloqueio de segundo trial gratuito (trialDurationDays=0): ${dupStatus.isExpired ? '✅ Impedido' : '❌ Falhou'}`,
+        `0. Suspensão temporária global ativa (modo gratuito sem bloqueio): ${GLOBAL_SUBSCRIPTIONS_ACTIVE === false && suspendedExpiredStatus.isActive && suspendedExpiredValidation.allowed ? '✅ Acesso gratuito ativo' : '❌ Falhou'}`,
+        `1. Campanha Especial de Natal (Dez 2026) preservada: ${christmasStatus.isChristmasCampaign && christmasStatus.isActive ? '✅ Preservada' : '❌ Falhou'}`,
+        `2. Novo profissional em Fev 2027 (14 dias grátis) preservado: ${newFebTrialStatus.isActive && newFebTrialStatus.daysRemaining === 14 ? '✅ 14 dias preservados' : '❌ Falhou'}`,
+        `3. Reativação futura — expiração bloqueia apenas quando subscriptionsEnabled=true: ${expiredStatus.isExpired && !expiredValidation.allowed ? '✅ Motor preservado' : '❌ Falhou'}`,
+        `4. Bloqueio de segundo trial gratuito (trialDurationDays=0) preservado: ${dupStatus.isExpired ? '✅ Preservado' : '❌ Falhou'}`,
         `5. Profissional com plano pago preservado (+20 dias): ${paidStatus.isActive && paidStatus.daysRemaining === 20 ? '✅ Preservado' : '❌ Falhou'}`,
-        `6. Tabela oficial: Semanal 2s (1.500 Kz) | Mensal 1m (3.000 Kz) | Trimestral 3m (8.000 Kz): ${pricesValid ? '✅ Conforme' : '❌ Falhou'}`
+        `6. Tabela oficial: Semanal 2s (1.500 Kz) | Mensal 1m (3.000 Kz) | Trimestral 3m (8.000 Kz): ${pricesValid ? '✅ Preservada' : '❌ Falhou'}`
       ]
     };
   });

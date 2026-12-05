@@ -1,11 +1,12 @@
 import { WorkFeedPost, ProfessionalProfile, User } from '../types';
-import { getProPlanStatus } from './planUtils';
+import { getProPlanStatus, GLOBAL_SUBSCRIPTIONS_ACTIVE } from './planUtils';
 
 export interface FeedRankingParams {
   post: WorkFeedPost;
   currentUser?: User | null;
   professionals: ProfessionalProfile[];
   selectedCategoryFilter?: string;
+  subscriptionsEnabled?: boolean;
 }
 
 /**
@@ -23,11 +24,17 @@ export interface FeedRankingParams {
  * e nunca são duplicadas ou alteradas.
  */
 export function calculateFeedScore(params: FeedRankingParams): number {
-  const { post, currentUser, professionals, selectedCategoryFilter } = params;
+  const {
+    post,
+    currentUser,
+    professionals,
+    selectedCategoryFilter,
+    subscriptionsEnabled = GLOBAL_SUBSCRIPTIONS_ACTIVE
+  } = params;
 
   // Encontrar o profissional real autor da publicação
   const pro = professionals.find(p => p.id === post.professionalId);
-  const proPlan = pro ? getProPlanStatus(pro) : null;
+  const proPlan = pro ? getProPlanStatus(pro, subscriptionsEnabled) : null;
 
   // Se a conta do profissional estiver bloqueada pelo Administrador, não pontuar
   if (pro?.blocked === true || (pro as any)?.accountStatus === 'BLOCKED') {
@@ -87,13 +94,15 @@ export function calculateFeedScore(params: FeedRankingParams): number {
     availabilityScore += 5;
   }
 
-  // 7. Estado da subscrição do profissional
+  // 7. Estado da subscrição do profissional (neutro quando subscrições estão suspensas)
   let subscriptionScore = 0;
-  if (proPlan?.isActive) {
-    subscriptionScore += 35;
-  } else {
-    // Profissional com plano expirado: publicação permanece visível, com pontuação ligeiramente inferior
-    subscriptionScore -= 10;
+  if (subscriptionsEnabled) {
+    if (proPlan?.isActive) {
+      subscriptionScore += 35;
+    } else {
+      // Profissional com plano expirado: publicação permanece visível, com pontuação ligeiramente inferior
+      subscriptionScore -= 10;
+    }
   }
 
   // Pontuação Total: Recência tem multiplicador prioritário (2.2x)
@@ -116,7 +125,8 @@ export function rankWorkFeedPosts(
   posts: WorkFeedPost[],
   currentUser: User | null | undefined,
   professionals: ProfessionalProfile[],
-  selectedCategoryFilter: string = 'Todas'
+  selectedCategoryFilter: string = 'Todas',
+  subscriptionsEnabled: boolean = GLOBAL_SUBSCRIPTIONS_ACTIVE
 ): WorkFeedPost[] {
   if (!posts || posts.length === 0) return [];
 
@@ -155,7 +165,8 @@ export function rankWorkFeedPosts(
       post,
       currentUser,
       pro,
-      selectedCategoryFilter
+      selectedCategoryFilter,
+      subscriptionsEnabled
     });
     const timestamp = new Date(post.createdAt).getTime() || 0;
     return { post, score, timestamp };
@@ -177,11 +188,18 @@ export interface FeedRankingFastParams {
   currentUser?: User | null;
   pro?: ProfessionalProfile | null;
   selectedCategoryFilter?: string;
+  subscriptionsEnabled?: boolean;
 }
 
 export function calculateFeedScoreFast(params: FeedRankingFastParams): number {
-  const { post, currentUser, pro, selectedCategoryFilter } = params;
-  const proPlan = pro ? getProPlanStatus(pro) : null;
+  const {
+    post,
+    currentUser,
+    pro,
+    selectedCategoryFilter,
+    subscriptionsEnabled = GLOBAL_SUBSCRIPTIONS_ACTIVE
+  } = params;
+  const proPlan = pro ? getProPlanStatus(pro, subscriptionsEnabled) : null;
 
   // Se a conta do profissional estiver bloqueada pelo Administrador, não pontuar
   if (pro?.blocked === true || (pro as any)?.accountStatus === 'BLOCKED') {
@@ -240,12 +258,14 @@ export function calculateFeedScoreFast(params: FeedRankingFastParams): number {
     availabilityScore += 5;
   }
 
-  // 7. Estado da subscrição do profissional
+  // 7. Estado da subscrição do profissional (neutro quando subscrições estão suspensas)
   let subscriptionScore = 0;
-  if (proPlan?.isActive) {
-    subscriptionScore += 35;
-  } else {
-    subscriptionScore -= 10;
+  if (subscriptionsEnabled) {
+    if (proPlan?.isActive) {
+      subscriptionScore += 35;
+    } else {
+      subscriptionScore -= 10;
+    }
   }
 
   return (recencyScore * 2.2)

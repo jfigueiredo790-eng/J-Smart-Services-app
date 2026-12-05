@@ -27,7 +27,8 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({ isOpen, on
     markNotificationAsRead, 
     currentUser,
     setActiveTab,
-    setActiveChatRequestId
+    setActiveChatRequestId,
+    subscriptionsEnabled
   } = useApp();
 
   const [filter, setFilter] = useState<'todas' | 'nao_lidas'>('todas');
@@ -35,7 +36,7 @@ export const NotificationModal: React.FC<NotificationModalProps> = ({ isOpen, on
   if (!isOpen) return null;
 
   // Filter notifications relevant strictly to current user role and active context
-  const userNotifs = notifications.filter(n => isNotificationForUser(n, currentUser));
+  const userNotifs = notifications.filter(n => isNotificationForUser(n, currentUser, { subscriptionsEnabled }));
 
   const filteredNotifs = filter === 'nao_lidas' 
     ? userNotifs.filter(n => !n.read) 

@@ -703,6 +703,8 @@ async function startServer() {
       workerAuthBackend: getWorkerAuthBackendMode(getServerFirebaseAuthEnv()),
       strictWorkerAuthOnly: isStrictWorkerAuthOnly(getServerFirebaseAuthEnv()),
       defaultCommissionPercent: 0,
+      subscriptionsEnabled: false,
+      subscriptionsSuspended: true,
       freeTrialDays: 14,
       proPlanMonthlyPriceKz: 3000,
       proPlans: [

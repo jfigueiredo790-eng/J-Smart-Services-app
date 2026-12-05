@@ -30,7 +30,7 @@ import {
 } from '../utils/planUtils';
 
 export const ProDashboard: React.FC = () => {
-  const { currentUser, userRole, requests, walletTransactions, updateUserProfile, setActiveTab } = useApp();
+  const { currentUser, userRole, requests, walletTransactions, updateUserProfile, setActiveTab, subscriptionsEnabled } = useApp();
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [selectedPlanKey, setSelectedPlanKey] = useState<ActivePaidPlanKey | null>(null);
 
@@ -44,7 +44,7 @@ export const ProDashboard: React.FC = () => {
 
   const isAvailable = (currentUser as any).status !== 'ocupado';
 
-  const planStatus = getProPlanStatus(currentUser);
+  const planStatus = getProPlanStatus(currentUser, subscriptionsEnabled);
   const formatDatePt = (iso?: string) => (iso ? new Date(iso).toLocaleDateString('pt-AO') : '—');
 
   const myRecentPlanTransactions = walletTransactions
@@ -62,6 +62,11 @@ export const ProDashboard: React.FC = () => {
   };
 
   const handleSubscribeClick = (planKey: ActivePaidPlanKey) => {
+    if (!subscriptionsEnabled) {
+      setFeedback({ type: 'success', message: 'A plataforma J Smart Services está em modo gratuito. Não precisa de ativar nem pagar qualquer plano nesta fase.' });
+      setTimeout(() => setFeedback(null), 6000);
+      return;
+    }
     if (userRole === 'admin') {
       setFeedback({ type: 'success', message: 'Como Administrador, tem acesso total ilimitado sem necessidade de pagamento de planos.' });
       setTimeout(() => setFeedback(null), 6000);
@@ -152,8 +157,39 @@ export const ProDashboard: React.FC = () => {
         </div>
       </div>
 
+      {/* Banner Modo Gratuito Global (Subscrições Temporariamente Suspensas) */}
+      {!subscriptionsEnabled && (
+        <div className="bg-gradient-to-r from-emerald-900 via-teal-900 to-slate-900 text-white p-5 rounded-3xl shadow-lg border border-emerald-400/40">
+          <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="w-11 h-11 rounded-2xl bg-emerald-400/20 border border-emerald-300/40 flex items-center justify-center text-emerald-300 shrink-0">
+                <ShieldCheck className="w-6 h-6" />
+              </div>
+              <div>
+                <span className="bg-emerald-400 text-slate-950 text-[10px] font-black px-2.5 py-0.5 rounded-md uppercase tracking-wider">
+                  Acesso 100% Gratuito
+                </span>
+                <h3 className="text-base sm:text-lg font-black text-white mt-1.5">
+                  Utilização Profissional Gratuita — Sem Subscrição Obrigatória
+                </h3>
+                <p className="text-xs text-emerald-100/90 mt-1 max-w-2xl leading-relaxed">
+                  As subscrições estão temporariamente suspensas na J Smart Services Angola. Pode aparecer nas pesquisas, receber e aceitar pedidos, conversar com clientes, publicar trabalhos no feed e concluir serviços sem qualquer pagamento.
+                </p>
+              </div>
+            </div>
+            <div className="bg-white/10 backdrop-blur-md px-4 py-2.5 rounded-2xl border border-white/20 text-center shrink-0">
+              <span className="text-[10px] uppercase font-black text-emerald-300 block tracking-wider">Estado da Conta</span>
+              <span className="text-xs font-black text-white flex items-center gap-1.5 justify-center mt-0.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" />
+                Acesso Livre
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Campanha Especial de Natal Banner (Nov 2026 – Jan 2027) */}
-      {planStatus.isChristmasCampaign && planStatus.isActive && (
+      {subscriptionsEnabled && planStatus.isChristmasCampaign && planStatus.isActive && (
         <div className="bg-gradient-to-r from-red-900 via-emerald-950 to-slate-900 text-white p-6 rounded-3xl shadow-xl border border-amber-400/40 space-y-3">
           <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
             <div className="flex items-start gap-3.5">
@@ -193,7 +229,7 @@ export const ProDashboard: React.FC = () => {
       )}
 
       {/* Trial Countdown Alert Banner (14 Dias Gratuitos a partir de 01/02/2027) */}
-      {!planStatus.isChristmasCampaign && !planStatus.isPromotionalPhase && planStatus.isTrial && planStatus.isActive && (
+      {subscriptionsEnabled && !planStatus.isChristmasCampaign && !planStatus.isPromotionalPhase && planStatus.isTrial && planStatus.isActive && (
         <div className={`p-5 rounded-3xl shadow-lg border text-white transition-all ${
           planStatus.alertStage === '24_hours'
             ? 'bg-gradient-to-r from-amber-600 via-rose-700 to-slate-900 border-amber-400/50'
@@ -262,7 +298,7 @@ export const ProDashboard: React.FC = () => {
       )}
 
       {/* Pending / Rejected Payment Review Banner (Private to Owner) */}
-      {latestPendingPlanTx && (
+      {subscriptionsEnabled && latestPendingPlanTx && (
         <div className="bg-amber-50 border-2 border-amber-300 rounded-3xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <Clock className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
@@ -284,7 +320,7 @@ export const ProDashboard: React.FC = () => {
         </div>
       )}
 
-      {latestRejectedPlanTx && planStatus.isExpired && (
+      {subscriptionsEnabled && latestRejectedPlanTx && planStatus.isExpired && (
         <div className="bg-rose-50 border-2 border-rose-300 rounded-3xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
@@ -307,7 +343,7 @@ export const ProDashboard: React.FC = () => {
       )}
 
       {/* Plan Expired Alert Banner (Trial or Paid Plan) */}
-      {planStatus.isExpired && (
+      {subscriptionsEnabled && planStatus.isExpired && (
         <div className="bg-gradient-to-r from-rose-900 via-slate-900 to-slate-950 text-white p-6 rounded-3xl shadow-xl border-2 border-rose-500/50 space-y-4">
           <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-rose-800/40 pb-4">
             <div className="flex items-start gap-3">
@@ -363,7 +399,7 @@ export const ProDashboard: React.FC = () => {
       )}
 
       {/* Active Paid Plan Banner */}
-      {!planStatus.isTrial && planStatus.isActive && (
+      {subscriptionsEnabled && !planStatus.isTrial && planStatus.isActive && (
         <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-5 rounded-3xl shadow-lg border border-indigo-500/30">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -425,7 +461,8 @@ export const ProDashboard: React.FC = () => {
 
       </div>
 
-      {/* SECTION: PLANOS DE SUBSCRIÇÃO */}
+      {/* SECTION: PLANOS DE SUBSCRIÇÃO (Oculta enquanto subscrições estiverem suspensas globalmente) */}
+      {subscriptionsEnabled && (
       <div id="planos-subscricao" className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div>
@@ -560,6 +597,7 @@ export const ProDashboard: React.FC = () => {
         </div>
 
       </div>
+      )}
 
       {/* Open Customer Leads in Angola */}
       <div>
@@ -568,7 +606,7 @@ export const ProDashboard: React.FC = () => {
           Oportunidades de Clientes em Angola ({openLeads.length})
         </h3>
 
-        {planStatus.isExpired ? (
+        {subscriptionsEnabled && planStatus.isExpired ? (
           <div className="bg-rose-50 border border-rose-200 rounded-3xl p-6 text-center space-y-3">
             <AlertTriangle className="w-10 h-10 text-rose-600 mx-auto" />
             <h4 className="font-black text-rose-900 text-base">
@@ -598,7 +636,7 @@ export const ProDashboard: React.FC = () => {
         )}
       </div>
 
-      {selectedPlanKey && (
+      {subscriptionsEnabled && selectedPlanKey && (
         <PlanPaymentModal
           planKey={selectedPlanKey}
           onClose={() => setSelectedPlanKey(null)}

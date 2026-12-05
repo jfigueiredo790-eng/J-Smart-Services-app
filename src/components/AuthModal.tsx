@@ -50,7 +50,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
     loginUserWithCredentialsAsync,
     loginAdminWithGoogleAsync,
     categories, 
-    isLoggedIn 
+    isLoggedIn,
+    subscriptionsEnabled
   } = useApp();
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -883,13 +884,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ onClose, initialRole = 'cl
                     <div className="flex items-center gap-1.5 text-emerald-700 font-black">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                       <span>
-                        {isWithinChristmasCampaign()
+                        {!subscriptionsEnabled
+                          ? 'Aprovação Automática & Acesso 100% Gratuito'
+                          : isWithinChristmasCampaign()
                           ? 'Campanha Especial de Natal — Grátis até 31/01/2027 (+14 dias em Fevereiro)'
                           : `Aprovação Automática & ${POST_CAMPAIGN_TRIAL_DAYS} Dias Gratuitos Corridos`}
                       </span>
                     </div>
                     <p className="text-slate-600 text-[10px] font-medium leading-relaxed">
-                      {isWithinChristmasCampaign()
+                      {!subscriptionsEnabled
+                        ? 'O seu perfil profissional fica ativo imediatamente e 100% gratuito, sem subscrição obrigatória nem taxas de adesão.'
+                        : isWithinChristmasCampaign()
                         ? `O seu perfil profissional fica ativo imediatamente e 100% gratuito durante Novembro, Dezembro e Janeiro (até 31/01/2027), seguido de +${POST_CAMPAIGN_TRIAL_DAYS} dias grátis a partir de 01/02/2027.`
                         : `O seu perfil profissional fica ativo imediatamente com ${POST_CAMPAIGN_TRIAL_DAYS} dias corridos gratuitos a partir da ativação (1 período gratuito por conta, sem reinício).`}
                     </p>

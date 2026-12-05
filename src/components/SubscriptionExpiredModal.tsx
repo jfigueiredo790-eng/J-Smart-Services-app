@@ -18,10 +18,10 @@ export const SubscriptionExpiredModal: React.FC<SubscriptionExpiredModalProps> =
   customTitle,
   customMessage
 }) => {
-  const { setActiveTab } = useApp();
+  const { setActiveTab, subscriptionsEnabled } = useApp();
   const [selectedPlan, setSelectedPlan] = useState<ActivePaidPlanKey | null>(null);
 
-  if (!isOpen) return null;
+  if (!isOpen || !subscriptionsEnabled) return null;
 
   const handleOpenProDashboard = () => {
     onClose();

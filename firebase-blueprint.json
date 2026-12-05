@@ -325,7 +325,10 @@
         "adminPhoneWhatsapp": { "type": "string", "maxLength": 30 },
         "adminPhoneExpress": { "type": "string", "maxLength": 30 },
         "adminBankName": { "type": "string", "maxLength": 120 },
-        "adminIban": { "type": "string", "maxLength": 64 }
+        "adminIban": { "type": "string", "maxLength": 64 },
+        "subscriptionsEnabled": { "type": "boolean" },
+        "subscriptionsUpdatedAt": { "type": "string", "maxLength": 64 },
+        "subscriptionsUpdatedBy": { "type": "string", "maxLength": 128 }
       }
     },
     "RecoveryOtp": {
